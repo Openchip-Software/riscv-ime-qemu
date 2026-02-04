@@ -2163,6 +2163,7 @@ static const rv_opcode_data *decode_inst_opcode(rv_decode *dec, rv_isa isa)
                     case 12: return &op_vclz_v;
                     case 13: return &op_vctz_v;
                     case 14: return &op_vcpop_v;
+                    case 22: return &op_vfext_vf2;
                     }
                     break;
                 case 20:
