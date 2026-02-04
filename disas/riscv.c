@@ -2080,7 +2080,10 @@ static const rv_opcode_data *decode_inst_opcode(rv_decode *dec, rv_isa isa)
                     case 21: return &op_vfncvt_rod_f_f_w;
                     case 22: return &op_vfncvt_rtz_xu_f_w;
                     case 23: return &op_vfncvt_rtz_x_f_w;
+                    case 25: return &op_vfncvt_f_f_q;
+                    case 27: return &op_vfncvt_sat_f_f_q;
                     case 29: return &op_vfncvtbf16_f_f_w;
+                    case 31: return &op_vfncvtbf16_sat_f_f_w;
                     }
                     break;
                 case 19:
