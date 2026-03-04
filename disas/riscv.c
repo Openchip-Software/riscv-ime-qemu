@@ -1277,6 +1277,8 @@ static const rv_opcode_data *decode_inst_opcode(rv_decode *dec, rv_isa isa)
                 case 1: return &op_vluxei64_v;
                 case 2: return &op_vlse64_v;
                 case 3: return &op_vloxei64_v;
+                case 4: return &op_vmtl_v;
+                case 5: return &op_vmttl_v;
                 }
                 break;
             }
@@ -1498,6 +1500,8 @@ static const rv_opcode_data *decode_inst_opcode(rv_decode *dec, rv_isa isa)
                 case 1: return &op_vsuxei64_v;
                 case 2: return &op_vsse64_v;
                 case 3: return &op_vsoxei64_v;
+                case 4: return &op_vmts_v;
+                case 5: return &op_vmtts_v;
                 }
                 break;
             }
@@ -2031,6 +2035,9 @@ static const rv_opcode_data *decode_inst_opcode(rv_decode *dec, rv_isa isa)
                 case 48: return &op_vwredsumu_vs;
                 case 49: return &op_vwredsum_vs;
                 case 53: return &op_vwsll_vv;
+                case 56: return &op_vmmacc_vv;
+                case 57: return &op_vwmmacc_vv;
+                case 58: return &op_vqwmmacc_vv;
                 case 61: return &op_vwabda_vv;
                 case 62: return &op_vwabdau_vv;
                 }
@@ -2094,6 +2101,9 @@ static const rv_opcode_data *decode_inst_opcode(rv_decode *dec, rv_isa isa)
                     case 16: return &op_vfclass_v;
                     }
                     break;
+                case 20: return &op_vfmmacc_vv;
+                case 21: return &op_vfwmmacc_vv;
+                case 22: return &op_vfqwmmacc_vv;
                 case 24: return &op_vmfeq_vv;
                 case 25: return &op_vmfle_vv;
                 case 27: return &op_vmflt_vv;
