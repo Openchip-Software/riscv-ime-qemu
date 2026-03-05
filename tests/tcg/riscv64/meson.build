@@ -17,6 +17,19 @@ tests += {
     'cflags': ['-nostdlib'],
     'qemu_args': ['-cpu', 'rv64,c=false'],
   },
+  'test-zvvmtls.c': {
+    'cflags': ['-march=rv64gcv'],
+    'qemu_args': ['-cpu', 'rv64,v=true,vlen=256,x-zvvm=true'],
+  },
+  'test-zvvmm-int.c': {
+    'cflags': ['-march=rv64gcv'],
+    'qemu_args': ['-cpu', 'rv64,v=true,vlen=256,x-zvvm=true'],
+  },
+  'test-zvvmm-fp.c': {
+    'cflags': ['-march=rv64gcv', '-lm'],
+    'qemu_args': ['-cpu', 'rv64,v=true,vlen=256,x-zvvm=true,zfbfmin=true,' +
+                  'zvfbfa=true,x-zvfofp8min=true'],
+  },
 }
 
 if 'qemu-riscv64' in emulators
