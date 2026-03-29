@@ -2038,6 +2038,7 @@ static const rv_opcode_data *decode_inst_opcode(rv_decode *dec, rv_isa isa)
                 case 56: return &op_vmmacc_vv;
                 case 57: return &op_vwmmacc_vv;
                 case 58: return &op_vqwmmacc_vv;
+                case 59: return &op_v8wmmacc_vv;
                 case 61: return &op_vwabda_vv;
                 case 62: return &op_vwabdau_vv;
                 }
@@ -2104,6 +2105,7 @@ static const rv_opcode_data *decode_inst_opcode(rv_decode *dec, rv_isa isa)
                 case 20: return &op_vfmmacc_vv;
                 case 21: return &op_vfwmmacc_vv;
                 case 22: return &op_vfqwmmacc_vv;
+                case 23: return &op_vf8wmmacc_vv;
                 case 24: return &op_vmfeq_vv;
                 case 25: return &op_vmfle_vv;
                 case 27: return &op_vmflt_vv;
