@@ -2035,10 +2035,20 @@ static const rv_opcode_data *decode_inst_opcode(rv_decode *dec, rv_isa isa)
                 case 48: return &op_vwredsumu_vs;
                 case 49: return &op_vwredsum_vs;
                 case 53: return &op_vwsll_vv;
-                case 56: return &op_vmmacc_vv;
-                case 57: return &op_vwmmacc_vv;
-                case 58: return &op_vqwmmacc_vv;
-                case 59: return &op_v8wmmacc_vv;
+                case 56:
+                    if ((inst >> 25) & 1) {
+                        return &op_vmmacc_vv;
+                    }
+                    break;
+                case 57:
+                    return ((inst >> 25) & 1) ? &op_vwmmacc_vv
+                                              : &op_vfwimmacc_vv;
+                case 58:
+                    return ((inst >> 25) & 1) ? &op_vqmmacc_vv
+                                              : &op_vfqimmacc_vv;
+                case 59:
+                    return ((inst >> 25) & 1) ? &op_v8wmmacc_vv
+                                              : &op_vf8wimmacc_vv;
                 case 61: return &op_vwabda_vv;
                 case 62: return &op_vwabdau_vv;
                 }
@@ -2102,9 +2112,13 @@ static const rv_opcode_data *decode_inst_opcode(rv_decode *dec, rv_isa isa)
                     case 16: return &op_vfclass_v;
                     }
                     break;
-                case 20: return &op_vfmmacc_vv;
+                case 20:
+                    if ((inst >> 25) & 1) {
+                        return &op_vfmmacc_vv;
+                    }
+                    break;
                 case 21: return &op_vfwmmacc_vv;
-                case 22: return &op_vfqwmmacc_vv;
+                case 22: return &op_vfqmmacc_vv;
                 case 23: return &op_vf8wmmacc_vv;
                 case 24: return &op_vmfeq_vv;
                 case 25: return &op_vmfle_vv;
@@ -3367,6 +3381,17 @@ static GString *format_inst(size_t tab, rv_decode *dec,
         case 'm':
             if (dec->vm == 0) {
                 g_string_append(buf, ",v0.t");
+            }
+            break;
+        case 'S':
+            if (dec->vm == 0) {
+                g_string_append(buf, ",v0.scale");
+            }
+            break;
+        case 'L':
+            if ((dec->inst >> 29) & 0b111) {
+                g_string_append_printf(buf, ",L%d",
+                                       1 << (((dec->inst >> 29) & 0b111) - 1));
             }
             break;
         case 'D':
