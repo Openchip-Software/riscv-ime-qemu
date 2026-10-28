@@ -46,6 +46,15 @@ tests += {
   },
 }
 
+# Again with the all-ones fill for agnostic elements enabled.
+tests += {
+  'test-zvvmtls.c': {
+    'test_name': 'test-zvvmtls-agnostic',
+    'qemu_args': ['-cpu', 'rv64,v=true,vlen=256,x-zvvm=true,' +
+                  'rvv_ta_all_1s=true,rvv_ma_all_1s=true'],
+  },
+}
+
 if 'qemu-riscv64' in emulators
   tcg_tests += {
     'riscv64-linux-user': {
