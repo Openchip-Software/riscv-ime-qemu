@@ -37,6 +37,15 @@ tests += {
   },
 }
 
+# Again with only lambda 1 and 2 supported; the argument tells the test.
+tests += {
+  'test-zvvmtls.c': {
+    'test_name': 'test-zvvmtls-lambda',
+    'qemu_args': ['-cpu', 'rv64,v=true,vlen=256,x-zvvm=true,zvvm-lambda=3'],
+    'wrapper': [prog_run_with_args, '3', '--'],
+  },
+}
+
 if 'qemu-riscv64' in emulators
   tcg_tests += {
     'riscv64-linux-user': {
