@@ -22,7 +22,7 @@ tests += {
     'qemu_args': ['-cpu', 'rv64,v=true,vlen=256,x-zvvm=true'],
   },
   'test-zvvmm-int.c': {
-    'cflags': ['-march=rv64gcv'],
+    'cflags': ['-march=rv64gcv', '-Wno-unused-function'],
     'qemu_args': ['-cpu', 'rv64,v=true,vlen=256,x-zvvm=true'],
   },
   'test-zvvmm-fp.c': {
@@ -31,7 +31,7 @@ tests += {
                   'zvfbfa=true,x-zvfofp8min=true'],
   },
   'test-zvvmm-mx.c': {
-    'cflags': ['-march=rv64gcv', '-lm'],
+    'cflags': ['-march=rv64gcv', '-lm', '-Wno-unused-function'],
     'qemu_args': ['-cpu', 'rv64,v=true,vlen=256,x-zvvm=true,zfbfmin=true,' +
                   'zvfbfa=true,x-zvvfmmmx=true'],
   },
