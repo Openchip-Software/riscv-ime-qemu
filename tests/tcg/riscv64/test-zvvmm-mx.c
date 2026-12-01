@@ -716,6 +716,118 @@ static int test_mxint_bs16(int accum_sew, int input_sew, int widening,
 }
 
 /* ====================================================================
+ * A/B register layout test (W > 1, LMUL > 1)
+ *
+ * Spec: each register of an A or B group holds LAMBDA × W consecutive
+ * K elements of every row; X[r][k] is in register k / (LAMBDA × W).
+ * vmtl.v at SEW places a row-major X[M][K] buffer exactly that way.
+ *
+ * Inputs growing along K and a different scale per 32-element block expose
+ * any helper that maps K to other register elements: products land in
+ * the wrong block and get the wrong scale.  Periodic data can hide this.
+ *
+ *   X[r][k] = k / 16 + r % 2     (same buffer for A and B; fits E2M1)
+ *   scale_s = 2^s                (block s = k / 32)
+ *   C[i][j] = sum_s scale_s × sum_{k in s} X[i][k] × X[j][k]
+ * ==================================================================== */
+
+#define MX_BLOCK_SIZE  32    /* spec block size for bs = 0 */
+#define E8M0_ONE       0x7F  /* 2^0 */
+
+enum in_fmt { IN_INT8, IN_E4M3, IN_E2M1 };
+
+static int layout_val(int r, int k)
+{
+    return k / 16 + r % 2;
+}
+
+/* E2M1 codes of the integers 0..4 (0, 1.0, 2.0, 3.0, 4.0) */
+static const uint8_t e2m1_int[] = { 0x0, 0x2, 0x4, 0x5, 0x6 };
+
+/* Store input k of a row-major buffer; 4-bit inputs: even k in low nibble. */
+static void put_input(uint8_t *buf, int idx, enum in_fmt fmt, int v)
+{
+    if (fmt == IN_E2M1) {
+        buf[idx / 2] |= e2m1_int[v] << (4 * (idx % 2));
+        return;
+    }
+    buf[idx] = fmt == IN_E4M3 ? float_to_e4m3((float)v) : (uint8_t)v;
+}
+
+static int test_ab_layout(int accum_sew, int widening, int lmul, int lambda,
+                          uint64_t vlenb, enum in_fmt fmt,
+                          emit_fn emit, const char *label)
+{
+    int M = vlenb / (accum_sew * lambda);
+    int mul_c = vlenb / (accum_sew * lambda * lambda);
+    int K = lambda * widening * lmul;
+    int S = K / MX_BLOCK_SIZE;
+    int R = lambda * accum_sew / 2;     /* scale pairs per row */
+
+    /* Need a legal C group and more than one scale block. */
+    if (mul_c < 1 || mul_c > 8 || M < 1 || S < 2 || S > R) {
+        return 0;
+    }
+
+    /* Row-major X[M][K]: one row per tile row. */
+    uint8_t  *X = calloc(M * K, 1);
+    uint8_t  *C = calloc(M * M, accum_sew);
+    uint16_t *scale_buf = calloc(vlenb / 2, sizeof(uint16_t));
+
+    for (int r = 0; r < M; r++) {
+        for (int k = 0; k < K; k++) {
+            put_input(X, r * K + k, fmt, layout_val(r, k));
+        }
+    }
+
+    /* pair at v0[r*R + s]: scale_A (low) = 2^s, scale_B (high) = 1. */
+    for (int r = 0; r < M; r++) {
+        for (int s = 0; s < S; s++) {
+            scale_buf[r * R + s] = (uint16_t)E8M0_ONE << 8 | (E8M0_ONE + s);
+        }
+    }
+    load_scale_v0(scale_buf, vlenb);
+
+    /* Load A and B: M rows of lambda*lmul SEW slots = K inputs each. */
+    uint64_t vl = (uint64_t)M * lambda * lmul;
+    set_macc_vtype(accum_sew, lmul, lambda, 0, 0, 0, vl);
+    DO_TILE(INSN_VMTL_V8,  X, (uint64_t)lambda * lmul);
+    DO_TILE(INSN_VMTL_V16, X, (uint64_t)lambda * lmul);
+    DO_VXOR_V24();
+
+    /* N = vl / (lambda*lmul) = M output columns. */
+    emit();
+
+    /* Store C with the C group geometry: LMUL = mul_c, LD = M. */
+    set_macc_vtype(accum_sew, mul_c, lambda, 0, 0, 0, (uint64_t)M * M);
+    DO_TILE(INSN_VMTS_V24, C, (uint64_t)M);
+
+    int fail = 0;
+    for (int i = 0; i < M; i++) {
+        for (int j = 0; j < M; j++) {
+            double ref = 0;
+            for (int k = 0; k < K; k++) {
+                double scale = ldexp(1.0, k / MX_BLOCK_SIZE);
+                ref += scale * layout_val(i, k) * layout_val(j, k);
+            }
+
+            uint64_t exp = int_to_accum_raw(ref, accum_sew, 0);
+            uint64_t got = read_elem(C, i * M + j, accum_sew);
+            if (got == exp) {
+                continue;
+            }
+            printf("FAIL %s m%d l%d K=%d: C[%d][%d] got %.6g exp %.6g\n",
+                   label, lmul, lambda, K, i, j,
+                   accum_raw_to_double(got, accum_sew, 0), ref);
+            fail = 1;
+        }
+    }
+
+    free(X); free(C); free(scale_buf);
+    return fail;
+}
+
+/* ====================================================================
  * MXINT operand order: A is read from vs1 (v16), B from vs2 (v8).
  *
  * The uniform fills used above give the same result with the operands
@@ -1002,6 +1114,19 @@ int main(void)
             tests++;
         }
     }
+
+    /* A/B register layout: W > 1, LMUL > 1, K_eff = 64 (two blocks) */
+    fail |= test_ab_layout(4, 4, 8, 2, vlenb, IN_E4M3, emit_vfqwmmacc_mx,
+                           "layout vfqwmmacc e4m3->f32");
+    fail |= test_ab_layout(8, 8, 8, 1, vlenb, IN_E4M3, emit_vf8wmmacc_mx,
+                           "layout vf8wmmacc e4m3->f64");
+    fail |= test_ab_layout(4, 4, 8, 2, vlenb, IN_INT8, emit_vqwmmacc_mx,
+                           "layout vfqwimmacc I8->F32");
+    fail |= test_ab_layout(8, 8, 8, 1, vlenb, IN_INT8, emit_v8wmmacc_mx,
+                           "layout vf8wimmacc I8->F64");
+    fail |= test_ab_layout(4, 8, 8, 1, vlenb, IN_E2M1, emit_vf8wmmacc_mx,
+                           "layout vf8wmmacc e2m1->f32");
+    tests += 5;
 
     if (fail) {
         printf("FAILED\n");
