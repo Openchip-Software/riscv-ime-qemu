@@ -25,6 +25,8 @@ test-zvvmtls: LDFLAGS += -static
 run-test-zvvmtls: QEMU_OPTS += -cpu rv64,v=true,vlen=256,x-zvvm=true
 
 # Again with only lambda 1 and 2 supported; the argument tells the test.
+# The -cpu options go in QEMU_OPTS: in the run-test call, their commas
+# would split the arguments.
 run-test-zvvmtls-lambda: QEMU_OPTS += -cpu rv64,v=true,vlen=256,x-zvvm=true,zvvm-lambda=3
 run-test-zvvmtls-lambda: test-zvvmtls
 	$(call run-test, $@, $(QEMU) $(QEMU_OPTS) $< 3)
@@ -50,3 +52,22 @@ TESTS += test-zvvmm-mx
 test-zvvmm-mx: CFLAGS += -march=rv64gcv -Wno-unused-function
 test-zvvmm-mx: LDFLAGS += -static -lm
 run-test-zvvmm-mx: QEMU_OPTS += -cpu rv64,v=true,vlen=256,x-zvvm=true,zfbfmin=true,zvfbfa=true,x-zvvfmmmx=true
+
+# Again without Zvfbfa: the BF16 and OFP8 accumulators select their format
+# with vtype.altfmt, which the IME types make writable on their own.
+run-test-zvvmm-fp-nozvfbfa: QEMU_OPTS += -cpu rv64,v=true,vlen=256,x-zvvm=true,zfbfmin=true,zvfbfa=false,x-zvfofp8min=true
+run-test-zvvmm-fp-nozvfbfa: test-zvvmm-fp
+	$(call run-test, $@, $(QEMU) $(QEMU_OPTS) $<)
+EXTRA_RUNS += run-test-zvvmm-fp-nozvfbfa
+
+run-test-zvvmm-mx-nozvfbfa: QEMU_OPTS += -cpu rv64,v=true,vlen=256,x-zvvm=true,zfbfmin=true,zvfbfa=false,x-zvvfmmmx=true
+run-test-zvvmm-mx-nozvfbfa: test-zvvmm-mx
+	$(call run-test, $@, $(QEMU) $(QEMU_OPTS) $<)
+EXTRA_RUNS += run-test-zvvmm-mx-nozvfbfa
+
+# MXINT only (integer types, tile load/store and Zvvfmmmx; no FP type and
+# no Zvfbfa): the I8 -> BF16 accumulator still needs vtype.altfmt.
+run-test-zvvmm-mx-int: QEMU_OPTS += -cpu rv64,v=true,vlen=256,x-zvvmm=true,x-zvvmtls=true,x-zvvfmmmx=true,zvfbfa=false
+run-test-zvvmm-mx-int: test-zvvmm-mx
+	$(call run-test, $@, $(QEMU) $(QEMU_OPTS) $< mxint)
+EXTRA_RUNS += run-test-zvvmm-mx-int
