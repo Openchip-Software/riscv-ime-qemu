@@ -357,7 +357,7 @@ static uint8_t float32_to_e4m3_with_nan(float32 v, float_status *fs)
     return r;
 }
 
-#define MX_SCALE_F16(sc, fs)   float32_to_float16(sc, false, fs)
+#define MX_SCALE_F16(sc, fs)   float32_to_float16(sc, true, fs)
 #define MX_SCALE_BF16(sc, fs)  float32_to_bfloat16(sc, fs)
 #define MX_SCALE_E4M3(sc, fs)  float32_to_e4m3_with_nan(sc, fs)
 #define MX_SCALE_E5M2(sc, fs)  float32_to_float8_e5m2(sc, false, fs)
