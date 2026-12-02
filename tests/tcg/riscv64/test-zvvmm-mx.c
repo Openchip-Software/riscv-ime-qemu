@@ -904,6 +904,112 @@ static int test_mxint_operands(int accum_sew,  /* 2=f16/bf16, 4=f32, 8=f64 */
     return fail;
 }
 
+/*
+ * ====================================================================
+ * NaN E8M0 scale
+ *
+ * The E8M0 encoding 0xFF is NaN.  If scale_A or scale_B of a block is NaN,
+ * the output element is the default NaN of the accumulator format and its
+ * evaluation stops at that block.  Reading and combining the scales raise
+ * no exception flags.
+ *
+ * A and B are all ones.  The scale of block nan_blk is NaN for scale_A of
+ * row 1 and for scale_B of column 2; every other scale is 1.0.  Row 1 and
+ * column 2 of C must be the default NaN, every other element K_eff, and
+ * fflags must stay clear: all other arithmetic is exact.
+ * ====================================================================
+ */
+
+static uint64_t default_nan(int accum_sew, int altfmt)
+{
+    switch (accum_sew) {
+    case 2:
+        return altfmt ? 0x7FC0 : 0x7E00;
+    case 4:
+        return 0x7FC00000u;
+    default:
+        return 0x7FF8000000000000ull;
+    }
+}
+
+static int test_nan_scale(int accum_sew, int widening, int lmul, int lambda,
+                          int altfmt, int in_bytes, uint16_t one,
+                          int nan_blk, uint64_t vlenb,
+                          emit_fn emit, const char *label)
+{
+    int M = vlenb / (accum_sew * lambda);
+    int mul_c = vlenb / (accum_sew * lambda * lambda);
+    int K = lambda * widening * lmul;
+    int S = (K + 31) / 32;              /* bs = 0: 32-element blocks */
+    int R = lambda * accum_sew / 2;     /* scale pairs per row */
+
+    /* Need a legal C group, rows 1 and 2, and block nan_blk. */
+    if (mul_c < 1 || mul_c > 8 || M < 3 || nan_blk >= S || S > R) {
+        return 0;
+    }
+
+    size_t ab_bytes = (size_t)vlenb * lmul;     /* one A or B group */
+    uint8_t  *X = malloc(ab_bytes);
+    uint8_t  *C = calloc(M * M, accum_sew);
+    uint16_t *scale_buf = calloc(vlenb / 2, sizeof(uint16_t));
+
+    /* All inputs one; for 4-bit inputs one holds two packed nibbles. */
+    for (size_t b = 0; b < ab_bytes; b += in_bytes) {
+        write_elem(X, b / in_bytes, in_bytes, one);
+    }
+
+    for (int r = 0; r < M; r++) {
+        for (int s = 0; s < S; s++) {
+            scale_buf[r * R + s] = (uint16_t)E8M0_ONE << 8 | E8M0_ONE;
+        }
+    }
+    scale_buf[1 * R + nan_blk] = (uint16_t)E8M0_ONE << 8 | 0xFF;  /* A, row 1 */
+    scale_buf[2 * R + nan_blk] = (uint16_t)0xFF << 8 | E8M0_ONE;  /* B, col 2 */
+    load_scale_v0(scale_buf, vlenb);
+
+    /* Zero all mul_c registers of C. */
+    set_macc_vtype(accum_sew, mul_c, lambda, altfmt, 0, 0, (uint64_t)M * M);
+    DO_VXOR_V24();
+
+    /* M rows of lambda*lmul SEW slots; N = M output columns. */
+    set_macc_vtype(accum_sew, lmul, lambda, altfmt, 0, 0,
+                   (uint64_t)M * lambda * lmul);
+    DO_TILE(INSN_VMTL_V8,  X, (uint64_t)lambda * lmul);
+    DO_TILE(INSN_VMTL_V16, X, (uint64_t)lambda * lmul);
+
+    uint64_t fflags;
+    asm volatile("csrw fflags, zero" : : : "memory");
+    emit();
+    asm volatile("csrr %0, fflags" : "=r"(fflags) : : "memory");
+
+    set_macc_vtype(accum_sew, mul_c, lambda, altfmt, 0, 0, (uint64_t)M * M);
+    DO_TILE(INSN_VMTS_V24, C, (uint64_t)M);
+
+    int fail = 0;
+    if (fflags) {
+        printf("FAIL %s m%d l%d blk%d: fflags 0x%lx, expected 0\n",
+               label, lmul, lambda, nan_blk, (unsigned long)fflags);
+        fail = 1;
+    }
+    for (int i = 0; i < M; i++) {
+        for (int j = 0; j < M; j++) {
+            uint64_t exp = (i == 1 || j == 2)
+                         ? default_nan(accum_sew, altfmt)
+                         : int_to_accum_raw(K, accum_sew, altfmt);
+            uint64_t got = read_elem(C, i * M + j, accum_sew);
+            if (got != exp) {
+                printf("FAIL %s m%d l%d blk%d: C[%d][%d] got 0x%lx "
+                       "exp 0x%lx\n", label, lmul, lambda, nan_blk, i, j,
+                       (unsigned long)got, (unsigned long)exp);
+                fail = 1;
+            }
+        }
+    }
+
+    free(X); free(C); free(scale_buf);
+    return fail;
+}
+
 int main(int argc, char **argv)
 {
     /*
@@ -1126,6 +1232,56 @@ int main(int argc, char **argv)
                                         operand_tests[t].label);
             tests++;
         }
+    }
+
+    /*
+     * NaN E8M0 scale, for each MX helper: byte and 4-bit FP inputs, byte
+     * and 4-bit integer inputs.  The LMUL = 8 cases have K_eff = 64, so
+     * the NaN sits in the second block.
+     */
+    static const struct {
+        int accum_sew, widening, lmul, lambda, altfmt, in_bytes;
+        uint16_t one;           /* encoding of 1 (two nibbles if 4-bit) */
+        int nan_blk;
+        int mxint;              /* also runs in "mxint" mode */
+        emit_fn emit;
+        const char *label;
+    } nan_tests[] = {
+        { 2, 2, 1, 2, 0, 1, 0x38,   0, 0, emit_vfwmmacc_mx,
+          "nan-scale vfwmmacc e4m3->f16" },
+        { 4, 4, 1, 1, 0, 1, 0x38,   0, 0, emit_vfqwmmacc_mx,
+          "nan-scale vfqwmmacc e4m3->f32" },
+        { 8, 8, 1, 1, 0, 1, 0x38,   0, 0, emit_vf8wmmacc_mx,
+          "nan-scale vf8wmmacc e4m3->f64" },
+        { 4, 8, 1, 1, 0, 1, 0x22,   0, 0, emit_vf8wmmacc_mx,
+          "nan-scale vf8wmmacc e2m1->f32" },
+        { 4, 8, 8, 1, 0, 1, 0x22,   1, 0, emit_vf8wmmacc_mx,
+          "nan-scale vf8wmmacc e2m1->f32" },
+        { 2, 2, 1, 2, 0, 1, 0x01,   0, 1, emit_vwmmacc_mx,
+          "nan-scale vfwimmacc I8->F16" },
+        { 2, 2, 1, 2, 1, 1, 0x01,   0, 1, emit_vwmmacc_mx,
+          "nan-scale vfwimmacc I8->BF16" },
+        { 4, 4, 1, 1, 0, 1, 0x01,   0, 1, emit_vqwmmacc_mx,
+          "nan-scale vfqwimmacc I8->F32" },
+        { 8, 4, 1, 1, 0, 2, 0x0001, 0, 1, emit_vqwmmacc_mx,
+          "nan-scale vfqwimmacc I16->F64" },
+        { 4, 4, 8, 1, 0, 1, 0x01,   1, 1, emit_vqwmmacc_mx,
+          "nan-scale vfqwimmacc I8->F32" },
+        { 2, 4, 1, 2, 0, 1, 0x11,   0, 1, emit_vqwmmacc_mx,
+          "nan-scale vfqimmacc I4->F16" },
+        { 4, 8, 8, 1, 0, 1, 0x11,   1, 1, emit_v8wmmacc_mx,
+          "nan-scale vf8wimmacc I4->F32" },
+    };
+    for (int t = 0; t < sizeof(nan_tests) / sizeof(nan_tests[0]); t++) {
+        if (mxint_only && !nan_tests[t].mxint) {
+            continue;
+        }
+        fail |= test_nan_scale(nan_tests[t].accum_sew, nan_tests[t].widening,
+                               nan_tests[t].lmul, nan_tests[t].lambda,
+                               nan_tests[t].altfmt, nan_tests[t].in_bytes,
+                               nan_tests[t].one, nan_tests[t].nan_blk, vlenb,
+                               nan_tests[t].emit, nan_tests[t].label);
+        tests++;
     }
 
     /* A/B register layout: W > 1, LMUL > 1, K_eff = 64 (two blocks) */
