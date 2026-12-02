@@ -950,7 +950,7 @@ static int test_nan_scale(int accum_sew, int widening, int lmul, int lambda,
 
     size_t ab_bytes = (size_t)vlenb * lmul;     /* one A or B group */
     uint8_t  *X = malloc(ab_bytes);
-    uint8_t  *C = calloc(M * M, accum_sew);
+    uint8_t  *C = calloc((size_t)M * (size_t)M, (size_t)accum_sew);
     uint16_t *scale_buf = calloc(vlenb / 2, sizeof(uint16_t));
 
     /* All inputs one; for 4-bit inputs one holds two packed nibbles. */
