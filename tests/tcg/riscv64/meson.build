@@ -55,6 +55,35 @@ tests += {
   },
 }
 
+# Again without Zvfbfa: the BF16 and OFP8 accumulators select their format
+# with vtype.altfmt, which the IME types make writable on their own.
+tests += {
+  'test-zvvmm-fp.c': {
+    'test_name': 'test-zvvmm-fp-nozvfbfa',
+    'qemu_args': ['-cpu', 'rv64,v=true,vlen=256,x-zvvm=true,zfbfmin=true,' +
+                  'zvfbfa=false,x-zvfofp8min=true'],
+  },
+}
+
+tests += {
+  'test-zvvmm-mx.c': {
+    'test_name': 'test-zvvmm-mx-nozvfbfa',
+    'qemu_args': ['-cpu', 'rv64,v=true,vlen=256,x-zvvm=true,zfbfmin=true,' +
+                  'zvfbfa=false,x-zvvfmmmx=true'],
+  },
+}
+
+# MXINT only (integer types, tile load/store and Zvvfmmmx; no FP type and
+# no Zvfbfa): the I8 -> BF16 accumulator still needs vtype.altfmt.
+tests += {
+  'test-zvvmm-mx.c': {
+    'test_name': 'test-zvvmm-mx-int',
+    'qemu_args': ['-cpu', 'rv64,v=true,vlen=256,x-zvvmm=true,x-zvvmtls=true,' +
+                  'x-zvvfmmmx=true,zvfbfa=false'],
+    'wrapper': [prog_run_with_args, 'mxint', '--'],
+  },
+}
+
 if 'qemu-riscv64' in emulators
   tcg_tests += {
     'riscv64-linux-user': {
