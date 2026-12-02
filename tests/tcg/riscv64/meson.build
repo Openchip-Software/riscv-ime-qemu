@@ -88,6 +88,19 @@ tests += {
   },
 }
 
+# Again at every other VLEN: the tile shape, the lambda of the block-size
+# 16 cases and K change with VLEN.
+foreach vlen : ['128', '512', '1024', '2048', '4096', '8192', '16384', '32768',
+                '65536']
+  tests += {
+    'test-zvvmm-mx.c': {
+      'test_name': 'test-zvvmm-mx-vlen' + vlen,
+      'qemu_args': ['-cpu', 'rv64,v=true,x-zvvm=true,zfbfmin=true,' +
+                    'zvfbfa=true,x-zvvfmmmx=true,vlen=' + vlen],
+    },
+  }
+endforeach
+
 if 'qemu-riscv64' in emulators
   tcg_tests += {
     'riscv64-linux-user': {
