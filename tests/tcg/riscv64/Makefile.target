@@ -30,6 +30,17 @@ run-test-vlm-vsm-16384: test-vlm-vsm
 	$(call run-test, $@, $(QEMU) $(QEMU_OPTS) $<)
 EXTRA_RUNS += run-test-vlm-vsm-16384
 
+# Full e8/m8 loads and stores: 2^16 elements at the largest VLEN.
+TESTS += test-vldst-vlmax
+test-vldst-vlmax: CFLAGS += -march=rv64gcv
+test-vldst-vlmax: LDFLAGS += -static
+run-test-vldst-vlmax: QEMU_OPTS += -cpu rv64,v=true,vlen=65536
+
+run-test-vldst-vlmax-4096: QEMU_OPTS += -cpu rv64,v=true,vlen=4096
+run-test-vldst-vlmax-4096: test-vldst-vlmax
+	$(call run-test, $@, $(QEMU) $(QEMU_OPTS) $<)
+EXTRA_RUNS += run-test-vldst-vlmax-4096
+
 TESTS += test-zvvmtls
 test-zvvmtls: CFLAGS += -march=rv64gcv
 test-zvvmtls: LDFLAGS += -static
