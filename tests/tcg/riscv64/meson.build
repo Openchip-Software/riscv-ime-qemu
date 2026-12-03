@@ -22,6 +22,11 @@ tests += {
     'cflags': ['-march=rv64gcv'],
     'qemu_args': ['-cpu', 'rv64,v=true,vlen=2048'],
   },
+  # Full e8/m8 loads and stores: 2^16 elements at the largest VLEN.
+  'test-vldst-vlmax.c': {
+    'cflags': ['-march=rv64gcv'],
+    'qemu_args': ['-cpu', 'rv64,v=true,vlen=65536'],
+  },
   'test-zvvmtls.c': {
     'cflags': ['-march=rv64gcv'],
     'qemu_args': ['-cpu', 'rv64,v=true,vlen=256,x-zvvm=true'],
@@ -110,6 +115,13 @@ tests += {
   'test-vlm-vsm.c': {
     'test_name': 'test-vlm-vsm-16384',
     'qemu_args': ['-cpu', 'rv64,v=true,vlen=16384'],
+  },
+}
+
+tests += {
+  'test-vldst-vlmax.c': {
+    'test_name': 'test-vldst-vlmax-4096',
+    'qemu_args': ['-cpu', 'rv64,v=true,vlen=4096'],
   },
 }
 
