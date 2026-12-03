@@ -465,10 +465,11 @@ vext_page_ldst_us(CPURISCVState *env, void *vd, target_ulong addr,
     MMUAccessType access_type = is_load ? MMU_DATA_LOAD : MMU_DATA_STORE;
 
     /*
-     * Maximum vector length is VLMAX == 2^16 == LMUL * VL / SEW, and
-     * occurs for LMUL == 8, SEW == 8, VL == 2^16.
+     * At most 2^16 elements: VLMAX == LMUL * VLEN / SEW reaches 2^16 for
+     * LMUL == 8, SEW == 8, VLEN == 2^16, and so does the byte count of
+     * vl8re8.v and vs8r.v at that VLEN. vstart + elems can equal 2^16.
      */
-    g_assert(env->vstart < UINT16_MAX && UINT16_MAX - env->vstart >= elems);
+    g_assert(env->vstart <= (1 << 16) && (1 << 16) - env->vstart >= elems);
 
     /* Check page permission/pmp/watchpoint/etc. */
     probe_pages(env, addr, size, ra, access_type, mmu_index, &host, &flags,
