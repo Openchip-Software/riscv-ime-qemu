@@ -634,7 +634,7 @@ void HELPER(vlm_v)(void *vd, void *v0, target_ulong base,
                     CPURISCVState *env, uint32_t desc)
 {
     /* evl = ceil(vl/8) */
-    uint8_t evl = (env->vl + 7) >> 3;
+    uint32_t evl = (env->vl + 7) >> 3;
     vext_ldst_us(vd, base, env, desc, lde_b_tlb, lde_b_host,
                  0, evl, GETPC(), true);
 }
@@ -643,7 +643,7 @@ void HELPER(vsm_v)(void *vd, void *v0, target_ulong base,
                     CPURISCVState *env, uint32_t desc)
 {
     /* evl = ceil(vl/8) */
-    uint8_t evl = (env->vl + 7) >> 3;
+    uint32_t evl = (env->vl + 7) >> 3;
     vext_ldst_us(vd, base, env, desc, ste_b_tlb, ste_b_host,
                  0, evl, GETPC(), false);
 }
