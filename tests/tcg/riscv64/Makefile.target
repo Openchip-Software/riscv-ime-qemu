@@ -19,6 +19,17 @@ test-fcvtmod: CFLAGS += -march=rv64imafdc
 test-fcvtmod: LDFLAGS += -static
 run-test-fcvtmod: QEMU_OPTS += -cpu rv64,d=true,zfa=true
 
+# vlm.v and vsm.v move ceil(vl/8) bytes: 256 at VLEN = 2048 with e8/m8.
+TESTS += test-vlm-vsm
+test-vlm-vsm: CFLAGS += -march=rv64gcv
+test-vlm-vsm: LDFLAGS += -static
+run-test-vlm-vsm: QEMU_OPTS += -cpu rv64,v=true,vlen=2048
+
+run-test-vlm-vsm-16384: QEMU_OPTS += -cpu rv64,v=true,vlen=16384
+run-test-vlm-vsm-16384: test-vlm-vsm
+	$(call run-test, $@, $(QEMU) $(QEMU_OPTS) $<)
+EXTRA_RUNS += run-test-vlm-vsm-16384
+
 TESTS += test-zvvmtls
 test-zvvmtls: CFLAGS += -march=rv64gcv
 test-zvvmtls: LDFLAGS += -static
