@@ -1015,18 +1015,21 @@ static int test_nan_scale(int accum_sew, int widening, int lmul, int lambda,
  * Exact E8M0 scaling
  *
  * The exponents of the two scales are added as integers and applied
- * exactly to the block sum; neither scale nor their product is rounded,
- * and combining them raises no flags.  Every A and B input is `in` and
- * every scale pair is (scale_a, scale_b), so each element of C, zero
- * before the instruction, must become `expect`.  The scale products used
- * here cannot be represented in float32 or in the C format, although all
- * but the overflowing result can.
+ * exactly; neither scale nor their product is rounded, and combining
+ * them raises no flags.  With floating-point inputs each sub-dot-product
+ * of W products is summed and scaled exactly and added to C with one
+ * rounding; with integer inputs this is done once per block.  Every A
+ * and B input is `in`, every scale pair is (scale_a, scale_b) and every
+ * element of C is c0 before the instruction, so each must become
+ * `expect`.  Most scale products used here cannot be represented in
+ * float32 or in the C format, although all but the overflowing result
+ * can.
  * ====================================================================
  */
 
 static int test_exact_scale(int accum_sew, int widening, int lmul, int lambda,
                             int altfmt, int in_bytes, uint16_t in,
-                            uint8_t scale_a, uint8_t scale_b,
+                            uint8_t scale_a, uint8_t scale_b, uint64_t c0,
                             uint64_t expect, uint64_t expect_fflags,
                             uint64_t vlenb, emit_fn emit, const char *label)
 {
@@ -1057,9 +1060,11 @@ static int test_exact_scale(int accum_sew, int widening, int lmul, int lambda,
     }
     load_scale_v0(scale_buf, vlenb);
 
-    /* Zero all mul_c registers of C. */
+    for (int e = 0; e < M * M; e++) {
+        write_elem(C, e, accum_sew, c0);
+    }
     set_macc_vtype(accum_sew, mul_c, lambda, altfmt, 0, 0, (uint64_t)M * M);
-    DO_VXOR_V24();
+    DO_TILE(INSN_VMTL_V24, C, (uint64_t)M);
 
     /* M rows of lambda*lmul SEW slots; N = M output columns. */
     set_macc_vtype(accum_sew, lmul, lambda, altfmt, 0, 0,
@@ -1373,65 +1378,76 @@ int main(int argc, char **argv)
     }
 
     /*
-     * Exact E8M0 scaling, for each MX helper.  The comments give the block
-     * sum and the combined exponent; fflags uses NX = 0x01 and OF = 0x04.
+     * Exact E8M0 scaling, for each MX helper.  The comments give the sum
+     * and the combined exponent; c0 is zero unless stated, and fflags uses
+     * NX = 0x01 and OF = 0x04.
      */
     static const struct {
         int accum_sew, widening, lmul, lambda, altfmt, in_bytes;
         uint16_t in;            /* input encoding (two nibbles if 4-bit) */
         uint8_t scale_a, scale_b;
-        uint64_t expect, expect_fflags;
+        uint64_t c0, expect, expect_fflags;
         int mxint;              /* also runs in "mxint" mode */
         emit_fn emit;
         const char *label;
     } scale_tests[] = {
         /* 4 * 16 * 16 = 2^10, exponent -30: 2^-20, a subnormal of F16 */
-        { 2, 2, 1, 2, 0, 1, 0x58,   0x70, 0x70, 0x0010, 0, 0,
+        { 2, 2, 1, 2, 0, 1, 0x58,   0x70, 0x70, 0, 0x0010, 0, 0,
           emit_vfwmmacc_mx, "exact-scale vfwmmacc e4m3->f16" },
         /* 2^10, exponent -150: 2^-140, a subnormal of F32 */
-        { 4, 4, 1, 1, 0, 1, 0x58,   0x34, 0x34, 0x00000200, 0, 0,
+        { 4, 4, 1, 1, 0, 1, 0x58,   0x34, 0x34, 0, 0x00000200, 0, 0,
           emit_vfqwmmacc_mx, "exact-scale vfqwmmacc e4m3->f32" },
         /* a zero block sum stays zero under the largest scales */
-        { 4, 4, 1, 1, 0, 1, 0x00,   0xFE, 0xFE, 0, 0, 0,
+        { 4, 4, 1, 1, 0, 1, 0x00,   0xFE, 0xFE, 0, 0, 0, 0,
           emit_vfqwmmacc_mx, "exact-scale vfqwmmacc e4m3->f32 zero" },
         /* 8 * 1 * 1 = 2^3, exponent 254: 2^257 */
-        { 8, 8, 1, 1, 0, 1, 0x38,   0xFE, 0xFE, 0x5000000000000000ull, 0, 0,
+        { 8, 8, 1, 1, 0, 1, 0x38,   0xFE, 0xFE, 0, 0x5000000000000000ull, 0, 0,
           emit_vf8wmmacc_mx, "exact-scale vf8wmmacc e4m3->f64" },
         /* 2^3, exponent -150: 2^-147 */
-        { 4, 8, 1, 1, 0, 1, 0x22,   0x34, 0x34, 0x00000004, 0, 0,
+        { 4, 8, 1, 1, 0, 1, 0x22,   0x34, 0x34, 0, 0x00000004, 0, 0,
           emit_vf8wmmacc_mx, "exact-scale vf8wmmacc e2m1->f32" },
         /* two blocks of 2^5, exponent -150: 2^-145 + 2^-145 */
-        { 4, 8, 8, 1, 0, 1, 0x22,   0x34, 0x34, 0x00000020, 0, 0,
+        { 4, 8, 8, 1, 0, 1, 0x22,   0x34, 0x34, 0, 0x00000020, 0, 0,
           emit_vf8wmmacc_mx, "exact-scale vf8wmmacc e2m1->f32" },
         /* twice 2 * 1 * 1 = 2^1, exponent -10: 2^-8 in E4M3, least 2^-9 */
-        { 1, 2, 1, 2, 0, 1, 0x22,   0x7A, 0x7A, 0x02, 0, 0,
+        { 1, 2, 1, 2, 0, 1, 0x22,   0x7A, 0x7A, 0, 0x02, 0, 0,
           emit_vfwmmacc_mx, "exact-scale vfwmmacc e2m1->e4m3" },
         /* twice 2^1, exponent -17: 2^-15 in E5M2, least 2^-16 */
-        { 1, 2, 1, 2, 1, 1, 0x22,   0x76, 0x77, 0x02, 0, 0,
+        { 1, 2, 1, 2, 1, 1, 0x22,   0x76, 0x77, 0, 0x02, 0, 0,
           emit_vfwmmacc_mx, "exact-scale vfwmmacc e2m1->e5m2" },
+        /*
+         * c0 = 2^25, ULP 4, LMUL = 2: one sub-dot-product of 2 per LMUL=1
+         * step.  Each update is a tie that rounds to even; the sum of the
+         * block, 4, must not be added in one update.
+         */
+        { 4, 2, 2, 1, 0, 2, 0x3C00, 0x7F, 0x7F, 0x4C000000, 0x4C000000, 0x01,
+          0, emit_vfwmmacc_mx, "sub-dot vfwmmacc f16->f32" },
+        /* the same with exponent 1: two updates of 4 */
+        { 4, 2, 2, 1, 0, 2, 0x3C00, 0x80, 0x7F, 0x4C000000, 0x4C000002, 0,
+          0, emit_vfwmmacc_mx, "sub-dot vfwmmacc f16->f32 scaled" },
         /* 4 * 16 * 16 = 2^10, exponent -30: 2^-20 */
-        { 2, 2, 1, 2, 0, 1, 16,     0x70, 0x70, 0x0010, 0, 1,
+        { 2, 2, 1, 2, 0, 1, 16,     0x70, 0x70, 0, 0x0010, 0, 1,
           emit_vwmmacc_mx, "exact-scale vfwimmacc I8->F16" },
         /* 4 * 64 * 64 = 2^14, exponent -140: 2^-126 */
-        { 2, 2, 1, 2, 1, 1, 64,     0x39, 0x39, 0x0080, 0, 1,
+        { 2, 2, 1, 2, 1, 1, 64,     0x39, 0x39, 0, 0x0080, 0, 1,
           emit_vwmmacc_mx, "exact-scale vfwimmacc I8->BF16" },
         /* 2^2, exponent 254: overflows F32 when rounded, without NV */
-        { 4, 4, 1, 1, 0, 1, 1,      0xFE, 0xFE, 0x7F800000, 0x05, 1,
+        { 4, 4, 1, 1, 0, 1, 1,      0xFE, 0xFE, 0, 0x7F800000, 0x05, 1,
           emit_vqwmmacc_mx, "exact-scale vfqwimmacc I8->F32" },
         /* a zero block sum stays zero under the largest scales */
-        { 4, 4, 1, 1, 0, 1, 0,      0xFE, 0xFE, 0, 0, 1,
+        { 4, 4, 1, 1, 0, 1, 0,      0xFE, 0xFE, 0, 0, 0, 1,
           emit_vqwmmacc_mx, "exact-scale vfqwimmacc I8->F32 zero" },
         /* 2^2, exponent 254: 2^256 */
-        { 8, 4, 1, 1, 0, 2, 1,      0xFE, 0xFE, 0x4FF0000000000000ull, 0, 1,
+        { 8, 4, 1, 1, 0, 2, 1,      0xFE, 0xFE, 0, 0x4FF0000000000000ull, 0, 1,
           emit_vqwmmacc_mx, "exact-scale vfqwimmacc I16->F64" },
         /* 8 * 1 * 1 = 2^3, exponent -254: 2^-251 */
-        { 8, 8, 1, 1, 0, 1, 1,      0x00, 0x00, 0x3040000000000000ull, 0, 1,
+        { 8, 8, 1, 1, 0, 1, 1,      0x00, 0x00, 0, 0x3040000000000000ull, 0, 1,
           emit_v8wmmacc_mx, "exact-scale vf8wimmacc I8->F64" },
         /* 8 * 4 * 4 = 2^7, exponent -30: 2^-23 */
-        { 2, 4, 1, 2, 0, 1, 0x44,   0x70, 0x70, 0x0002, 0, 1,
+        { 2, 4, 1, 2, 0, 1, 0x44,   0x70, 0x70, 0, 0x0002, 0, 1,
           emit_vqwmmacc_mx, "exact-scale vfqimmacc I4->F16" },
         /* 8 * 1 * 1 = 2^3, exponent -150: 2^-147 */
-        { 4, 8, 1, 1, 0, 1, 0x11,   0x34, 0x34, 0x00000004, 0, 1,
+        { 4, 8, 1, 1, 0, 1, 0x11,   0x34, 0x34, 0, 0x00000004, 0, 1,
           emit_v8wmmacc_mx, "exact-scale vf8wimmacc I4->F32" },
     };
     for (int t = 0; t < sizeof(scale_tests) / sizeof(scale_tests[0]); t++) {
@@ -1444,7 +1460,7 @@ int main(int argc, char **argv)
                                  scale_tests[t].altfmt,
                                  scale_tests[t].in_bytes, scale_tests[t].in,
                                  scale_tests[t].scale_a,
-                                 scale_tests[t].scale_b,
+                                 scale_tests[t].scale_b, scale_tests[t].c0,
                                  scale_tests[t].expect,
                                  scale_tests[t].expect_fflags, vlenb,
                                  scale_tests[t].emit, scale_tests[t].label);

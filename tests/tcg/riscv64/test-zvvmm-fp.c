@@ -1072,6 +1072,89 @@ static int test_vf8wmmacc_fp4(int lmul, int lambda, uint64_t vlenb,
  * Main
  * ==================================================================== */
 
+/*
+ * ====================================================================
+ * Test: one rounded update of C per sub-dot-product (W > 1)
+ *
+ * The W products of a sub-dot-product are summed exactly and added to C
+ * with one rounding; C is not rounded after each product, and
+ * sub-dot-products are not merged.  All inputs are 1.0 and every C
+ * element starts at c0, where a product of 1.0 is at most half an ULP.
+ * ====================================================================
+ */
+
+static int test_subdot(int accum_sew, int widening, int lmul, int lambda,
+                       int in_bytes, uint16_t one, uint64_t c0,
+                       uint64_t expect, uint64_t expect_fflags,
+                       uint64_t vlenb, const char *label)
+{
+    int M = vlenb / (accum_sew * lambda);
+    int mul_c = vlenb / (accum_sew * lambda * lambda);
+
+    if (mul_c < 1 || mul_c > 8 || M < 1) {
+        return 0;
+    }
+
+    size_t ab_bytes = (size_t)vlenb * lmul;     /* one A or B group */
+    uint8_t *X = malloc(ab_bytes);
+    uint8_t *C = calloc((size_t)M * (size_t)M, (size_t)accum_sew);
+
+    /* For 4-bit inputs `one` holds two packed nibbles. */
+    for (size_t b = 0; b < ab_bytes; b += in_bytes) {
+        write_elem(X, b / in_bytes, in_bytes, one);
+    }
+    for (int i = 0; i < M * M; i++) {
+        write_elem(C, i, accum_sew, c0);
+    }
+
+    set_macc_vtype_vl(accum_sew, mul_c, lambda, 0, 0, 0, (uint64_t)M * M);
+    DO_TILE(INSN_VMTL_V16, C, (uint64_t)M);
+
+    /* M rows of lambda*lmul SEW slots; N = M output columns. */
+    set_macc_vtype_vl(accum_sew, lmul, lambda, 0, 0, 0,
+                      (uint64_t)M * lambda * lmul);
+    DO_TILE(INSN_VMTL_V0, X, (uint64_t)lambda * lmul);
+    DO_TILE(INSN_VMTL_V8, X, (uint64_t)lambda * lmul);
+
+    uint64_t fflags;
+    asm volatile("csrw fflags, zero" : : : "memory");
+    switch (widening) {
+    case 2:
+        DO_MACC(INSN_VFWMMACC_VV);
+        break;
+    case 4:
+        DO_MACC(INSN_VFQWMMACC_VV);
+        break;
+    default:
+        DO_MACC(INSN_VF8WMMACC_VV);
+        break;
+    }
+    asm volatile("csrr %0, fflags" : "=r"(fflags) : : "memory");
+
+    set_macc_vtype_vl(accum_sew, mul_c, lambda, 0, 0, 0, (uint64_t)M * M);
+    DO_TILE(INSN_VMTS_V16, C, (uint64_t)M);
+
+    int fail = 0;
+    if (fflags != expect_fflags) {
+        printf("FAIL %s m%d l%d: fflags 0x%lx, expected 0x%lx\n",
+               label, lmul, lambda, (unsigned long)fflags,
+               (unsigned long)expect_fflags);
+        fail = 1;
+    }
+    for (int i = 0; i < M * M; i++) {
+        uint64_t got = read_elem(C, i, accum_sew);
+        if (got != expect) {
+            printf("FAIL %s m%d l%d: C[%d][%d] got 0x%lx exp 0x%lx\n",
+                   label, lmul, lambda, i / M, i % M,
+                   (unsigned long)got, (unsigned long)expect);
+            fail = 1;
+        }
+    }
+
+    free(X); free(C);
+    return fail;
+}
+
 int main(void)
 {
     uint64_t vlenb;
@@ -1399,6 +1482,46 @@ int main(void)
                                     0, 1, 0, "vf8wmmacc e5m2xe4m3->f64");
             tests++;
         }
+    }
+
+    /*
+     * One rounded update of C per sub-dot-product.  The comments give c0,
+     * its ULP and the updates; fflags uses NX = 0x01.
+     */
+    static const struct {
+        int accum_sew, widening, lmul, lambda, in_bytes;
+        uint16_t one;           /* encoding of 1.0 (two nibbles if 4-bit) */
+        uint64_t c0, expect, expect_fflags;
+        const char *label;
+    } subdot_tests[] = {
+        /* 2^24, ULP 2: one update of 2 */
+        { 4, 2, 1, 1, 2, 0x3C00, 0x4B800000, 0x4B800001, 0,
+          "sub-dot vfwmmacc f16->f32" },
+        /* 2^25, ULP 4: two updates of 2, each a tie that rounds to even */
+        { 4, 2, 2, 1, 2, 0x3C00, 0x4C000000, 0x4C000000, 0x01,
+          "sub-dot vfwmmacc f16->f32" },
+        /* 2^11, ULP 2: two updates of 2 */
+        { 2, 2, 1, 2, 1, 0x38,   0x6800, 0x6802, 0,
+          "sub-dot vfwmmacc e4m3->f16" },
+        /* 2^25, ULP 4: one update of 4 */
+        { 4, 4, 1, 1, 1, 0x38,   0x4C000000, 0x4C000001, 0,
+          "sub-dot vfqwmmacc e4m3->f32" },
+        /* 2^12, ULP 4: two updates of 4 */
+        { 2, 4, 1, 2, 1, 0x22,   0x6C00, 0x6C02, 0,
+          "sub-dot vfqwmmacc e2m1->f16" },
+        /* 2^54, ULP 4: one update of 8 */
+        { 8, 8, 1, 1, 1, 0x38,   0x4350000000000000ull,
+          0x4350000000000002ull, 0, "sub-dot vf8wmmacc e4m3->f64" },
+    };
+    for (int t = 0; t < sizeof(subdot_tests) / sizeof(subdot_tests[0]); t++) {
+        fail |= test_subdot(subdot_tests[t].accum_sew,
+                            subdot_tests[t].widening, subdot_tests[t].lmul,
+                            subdot_tests[t].lambda, subdot_tests[t].in_bytes,
+                            subdot_tests[t].one, subdot_tests[t].c0,
+                            subdot_tests[t].expect,
+                            subdot_tests[t].expect_fflags, vlenb,
+                            subdot_tests[t].label);
+        tests++;
     }
 
     if (fail) {
