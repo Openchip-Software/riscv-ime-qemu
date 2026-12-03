@@ -1403,11 +1403,11 @@ int main(int argc, char **argv)
         /* two blocks of 2^5, exponent -150: 2^-145 + 2^-145 */
         { 4, 8, 8, 1, 0, 1, 0x22,   0x34, 0x34, 0x00000020, 0, 0,
           emit_vf8wmmacc_mx, "exact-scale vf8wmmacc e2m1->f32" },
-        /* 4 * 1 * 1 = 2^2, exponent -11: 2^-9, the least value of E4M3 */
-        { 1, 2, 1, 2, 0, 1, 0x22,   0x79, 0x7A, 0x01, 0, 0,
+        /* twice 2 * 1 * 1 = 2^1, exponent -10: 2^-8 in E4M3, least 2^-9 */
+        { 1, 2, 1, 2, 0, 1, 0x22,   0x7A, 0x7A, 0x02, 0, 0,
           emit_vfwmmacc_mx, "exact-scale vfwmmacc e2m1->e4m3" },
-        /* 2^2, exponent -18: 2^-16, the least value of E5M2 */
-        { 1, 2, 1, 2, 1, 1, 0x22,   0x76, 0x76, 0x01, 0, 0,
+        /* twice 2^1, exponent -17: 2^-15 in E5M2, least 2^-16 */
+        { 1, 2, 1, 2, 1, 1, 0x22,   0x76, 0x77, 0x02, 0, 0,
           emit_vfwmmacc_mx, "exact-scale vfwmmacc e2m1->e5m2" },
         /* 4 * 16 * 16 = 2^10, exponent -30: 2^-20 */
         { 2, 2, 1, 2, 0, 1, 16,     0x70, 0x70, 0x0010, 0, 1,

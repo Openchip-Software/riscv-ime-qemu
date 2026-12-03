@@ -797,10 +797,13 @@ static int test_vfwmmacc_fp4(int lmul, int lambda, uint64_t vlenb,
     DO_MACC(INSN_VFWMMACC_VV);
     DO_TILE(INSN_VMTS_V16, C_dst, (uint64_t)linesize);
 
-    /* Reference: accumulate 1.0×1.0 with per-step FP8 rounding */
+    /*
+     * Reference: one update per sub-dot-product of two products of
+     * 1.0×1.0, rounded to FP8 after each update.
+     */
     double ref_acc = 0.0;
-    for (int k = 0; k < k_eff; k++) {
-        ref_acc += 1.0;
+    for (int k = 0; k < k_eff; k += 2) {
+        ref_acc += 2.0;
         uint64_t r = double_to_fp_raw(ref_acc, accum_sew, altfmt);
         ref_acc = fp_raw_to_double(r, accum_sew, altfmt);
     }
@@ -880,10 +883,13 @@ static int test_vfqwmmacc_fp4(int lmul, int lambda, uint64_t vlenb,
     DO_MACC(INSN_VFQWMMACC_VV);
     DO_TILE(INSN_VMTS_V16, C_dst, (uint64_t)linesize_c);
 
-    /* Reference: k_eff products of 1.0×1.0 accumulated in f16/bf16 */
+    /*
+     * Reference: one update per sub-dot-product of four products of
+     * 1.0×1.0, rounded to f16/bf16 after each update.
+     */
     double ref_acc = 0.0;
-    for (int k = 0; k < k_eff; k++) {
-        ref_acc += 1.0;
+    for (int k = 0; k < k_eff; k += 4) {
+        ref_acc += 4.0;
         uint64_t r = double_to_fp_raw(ref_acc, accum_sew, altfmt);
         ref_acc = fp_raw_to_double(r, accum_sew, altfmt);
     }
