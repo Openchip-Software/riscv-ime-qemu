@@ -53,6 +53,11 @@ test-zvvmm-mx: CFLAGS += -march=rv64gcv -Wno-unused-function
 test-zvvmm-mx: LDFLAGS += -static -lm
 run-test-zvvmm-mx: QEMU_OPTS += -cpu rv64,v=true,vlen=256,x-zvvm=true,zfbfmin=true,zvfbfa=true,x-zvvfmmmx=true
 
+TESTS += test-zvvmm-illegal
+test-zvvmm-illegal: CFLAGS += -march=rv64gcv
+test-zvvmm-illegal: LDFLAGS += -static
+run-test-zvvmm-illegal: QEMU_OPTS += -cpu rv64,v=true,vlen=256,x-zvvm=true,x-zvvfmmmx=true
+
 # Again without Zvfbfa: the BF16 and OFP8 accumulators select their format
 # with vtype.altfmt, which the IME types make writable on their own.
 run-test-zvvmm-fp-nozvfbfa: QEMU_OPTS += -cpu rv64,v=true,vlen=256,x-zvvm=true,zfbfmin=true,zvfbfa=false,x-zvfofp8min=true
