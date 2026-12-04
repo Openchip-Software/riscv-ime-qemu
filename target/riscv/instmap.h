@@ -200,6 +200,12 @@ enum {
     OPC_RISC_FSD   = OPC_RISC_FP_STORE | (0x3 << 12),
 };
 
+/* funct3 range of the scalar FP loads and stores, H to Q */
+enum {
+    FP_WIDTH_MIN = 0x1,
+    FP_WIDTH_MAX = 0x4,
+};
+
 #define MASK_OP_FP_FMADD(op)   (MASK_OP_MAJOR(op) | (op & (0x3 << 25)))
 enum {
     OPC_RISC_FMADD_S = OPC_RISC_FMADD | (0x0 << 25),
