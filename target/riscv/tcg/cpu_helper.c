@@ -1795,6 +1795,17 @@ bool riscv_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
     return true;
 }
 
+/*
+ * LOAD-FP and STORE-FP hold both scalar FP and vector accesses.  The
+ * width in funct3 tells them apart, e.g. 3 is fld, 7 is vle64.v.
+ */
+static bool is_scalar_fp_width(target_ulong insn)
+{
+    uint32_t width = GET_FUNCT3(insn);
+
+    return width >= FP_WIDTH_MIN && width <= FP_WIDTH_MAX;
+}
+
 static target_ulong riscv_transformed_insn(CPURISCVState *env,
                                            target_ulong insn,
                                            target_ulong taddr)
@@ -1965,15 +1976,25 @@ static target_ulong riscv_transformed_insn(CPURISCVState *env,
             access_rs1 = GET_RS1(insn);
             access_size = 1 << GET_FUNCT3(insn);
             break;
-        case OPC_RISC_LOAD:
         case OPC_RISC_FP_LOAD:
+            /* Vector loads have no transformed form: report 0 */
+            if (!is_scalar_fp_width(insn)) {
+                break;
+            }
+            /* fall through */
+        case OPC_RISC_LOAD:
             xinsn = SET_I_IMM(insn, 0);
             access_rs1 = GET_RS1(insn);
             access_imm = GET_IMM(insn);
             access_size = 1 << GET_FUNCT3(insn);
             break;
-        case OPC_RISC_STORE:
         case OPC_RISC_FP_STORE:
+            /* Same for vector stores */
+            if (!is_scalar_fp_width(insn)) {
+                break;
+            }
+            /* fall through */
+        case OPC_RISC_STORE:
             xinsn = SET_S_IMM(insn, 0);
             access_rs1 = GET_RS1(insn);
             access_imm = GET_STORE_IMM(insn);
