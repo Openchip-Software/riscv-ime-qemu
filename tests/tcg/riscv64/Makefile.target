@@ -71,3 +71,20 @@ run-test-zvvmm-mx-int: QEMU_OPTS += -cpu rv64,v=true,vlen=256,x-zvvmm=true,x-zvv
 run-test-zvvmm-mx-int: test-zvvmm-mx
 	$(call run-test, $@, $(QEMU) $(QEMU_OPTS) $< mxint)
 EXTRA_RUNS += run-test-zvvmm-mx-int
+
+# Again at the smallest VLEN, a larger one and the largest: the tile
+# shape, the lambda of the block-size 16 cases and K change with VLEN.
+run-test-zvvmm-mx-vlen128: QEMU_OPTS += -cpu rv64,v=true,vlen=128,x-zvvm=true,zfbfmin=true,zvfbfa=true,x-zvvfmmmx=true
+run-test-zvvmm-mx-vlen128: test-zvvmm-mx
+	$(call run-test, $@, $(QEMU) $(QEMU_OPTS) $<)
+EXTRA_RUNS += run-test-zvvmm-mx-vlen128
+
+run-test-zvvmm-mx-vlen1024: QEMU_OPTS += -cpu rv64,v=true,vlen=1024,x-zvvm=true,zfbfmin=true,zvfbfa=true,x-zvvfmmmx=true
+run-test-zvvmm-mx-vlen1024: test-zvvmm-mx
+	$(call run-test, $@, $(QEMU) $(QEMU_OPTS) $<)
+EXTRA_RUNS += run-test-zvvmm-mx-vlen1024
+
+run-test-zvvmm-mx-vlen65536: QEMU_OPTS += -cpu rv64,v=true,vlen=65536,x-zvvm=true,zfbfmin=true,zvfbfa=true,x-zvvfmmmx=true
+run-test-zvvmm-mx-vlen65536: test-zvvmm-mx
+	$(call run-test, $@, $(QEMU) $(QEMU_OPTS) $<)
+EXTRA_RUNS += run-test-zvvmm-mx-vlen65536
