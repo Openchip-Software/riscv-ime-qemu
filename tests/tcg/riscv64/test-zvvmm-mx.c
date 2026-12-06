@@ -247,19 +247,21 @@ static double accum_raw_to_double(uint64_t raw, int accum_sew, int altfmt)
 /* ====================================================================
  * MX FP MACC test helper
  *
- * Uses uniform input values of 1.0 for all A, B elements.
- * IP[i][j] = K (in FP accumulator type).
+ * Uses uniform input values for all A, B elements: 1.0, or +0 when
+ * zero_inputs is set.
+ * IP[i][j] = K (in FP accumulator type), or 0.
  * scale[i][j] = scale_combined = e8m0_A × e8m0_B.
- * C_out[i][j] = scale * K + C_init[i][j].
+ * C_out[i][j] = scale * IP + C_init[i][j].
  * ==================================================================== */
 
-static int test_mx_fmmacc(int accum_sew,  /* 2=f16/bf16, 4=f32, 8=f64 */
-                           int input_sew,  /* input element size in bytes */
-                           int widening,   /* 1=same-width, 2=widen, 4=qwiden */
-                           int lmul, int lambda, uint64_t vlenb,
-                           int altfmt, int altfmt_a, int altfmt_b,
-                           uint8_t scale_a_e8m0, uint8_t scale_b_e8m0,
-                           emit_fn emit, const char *label)
+static int test_mx_fmmacc_in(int accum_sew,  /* 2=f16/bf16, 4=f32, 8=f64 */
+                             int input_sew,  /* input element size in bytes */
+                             int widening,   /* 1=same, 2=widen, 4=qwiden */
+                             int lmul, int lambda, uint64_t vlenb,
+                             int altfmt, int altfmt_a, int altfmt_b,
+                             uint8_t scale_a_e8m0, uint8_t scale_b_e8m0,
+                             int zero_inputs,
+                             emit_fn emit, const char *label)
 {
     int M = vlenb / (accum_sew * lambda);
     int mul_c = vlenb / (accum_sew * lambda * lambda);
@@ -293,8 +295,8 @@ static int test_mx_fmmacc(int accum_sew,  /* 2=f16/bf16, 4=f32, 8=f64 */
     uint8_t *C_dst  = calloc(c_nelem, accum_sew);
     uint16_t *scale_buf = calloc(vlenb / 2, sizeof(uint16_t));
 
-    /* Fill A with 1.0 in input format */
-    {
+    /* Fill A with 1.0 in input format (calloc leaves +0) */
+    if (!zero_inputs) {
         uint64_t one_raw;
         if (input_sew == 1)      one_raw = float_to_e4m3(1.0f);
         else if (input_sew == 2 && altfmt_a)
@@ -307,8 +309,8 @@ static int test_mx_fmmacc(int accum_sew,  /* 2=f16/bf16, 4=f32, 8=f64 */
         }
     }
 
-    /* Fill B with 1.0 in input format */
-    {
+    /* Fill B with 1.0 in input format (calloc leaves +0) */
+    if (!zero_inputs) {
         uint64_t one_raw;
         if (input_sew == 1)      one_raw = float_to_e4m3(1.0f);
         else if (input_sew == 2 && altfmt_b)
@@ -353,7 +355,7 @@ static int test_mx_fmmacc(int accum_sew,  /* 2=f16/bf16, 4=f32, 8=f64 */
     int fail = 0;
     for (int row = 0; row < M; row++) {
         for (int col = 0; col < N_active; col++) {
-            double expected_d = sc_combined * K;
+            double expected_d = zero_inputs ? 0.0 : sc_combined * K;
             uint64_t expected = int_to_accum_raw(expected_d, accum_sew, altfmt);
             int flat = row * M + col;
             uint64_t got = read_elem(C_dst, flat, accum_sew);
@@ -369,6 +371,17 @@ static int test_mx_fmmacc(int accum_sew,  /* 2=f16/bf16, 4=f32, 8=f64 */
 
     free(A_buf); free(B_buf); free(C_dst); free(scale_buf);
     return fail;
+}
+
+static int test_mx_fmmacc(int accum_sew, int input_sew, int widening,
+                          int lmul, int lambda, uint64_t vlenb,
+                          int altfmt, int altfmt_a, int altfmt_b,
+                          uint8_t scale_a_e8m0, uint8_t scale_b_e8m0,
+                          emit_fn emit, const char *label)
+{
+    return test_mx_fmmacc_in(accum_sew, input_sew, widening, lmul, lambda,
+                             vlenb, altfmt, altfmt_a, altfmt_b,
+                             scale_a_e8m0, scale_b_e8m0, 0, emit, label);
 }
 
 /* ====================================================================
@@ -1009,6 +1022,11 @@ static int test_bs16_legality(int accum_sew, int widening, int lmul,
  * and every other element 0; with A and B swapped, the 1.0 lands in
  * C[1][0] instead.
  *
+ * Every block scale is 2^(2 * (scale_e8m0 - 127)), applied exactly to the
+ * block sum before it is rounded to the C format.  With 0xFE (2^254) the
+ * zero blocks stay +0 and C[0][1] overflows to +inf below F64; with 0x01
+ * (2^-252) C[0][1] underflows to +0 below F64.
+ *
  * LMUL is 1, so row i of A and column j of B each take lambda SEW-wide
  * slots of their register, in order.  The first input element of a slot
  * is its low byte (or low nibble), whatever the input width.
@@ -1017,6 +1035,7 @@ static int test_bs16_legality(int accum_sew, int widening, int lmul,
 static int test_mxint_operands(int accum_sew,  /* 2=f16/bf16, 4=f32, 8=f64 */
                                int lambda, uint64_t vlenb,
                                int altfmt,     /* 0=f16/f32/f64, 1=bf16 */
+                               uint8_t scale_e8m0,
                                emit_fn emit, const char *label)
 {
     int M = vlenb / (accum_sew * lambda);
@@ -1038,10 +1057,11 @@ static int test_mxint_operands(int accum_sew,  /* 2=f16/bf16, 4=f32, 8=f64 */
     A_buf[0] = 1;                               /* A[0][0] */
     B_buf[lambda * accum_sew] = 1;              /* B[0][1] */
 
-    /* All scales 2^0 */
+    /* Every scale pair: scale_A = scale_B = scale_e8m0 */
     for (int i = 0; i < (int)(vlenb / 2); i++) {
-        scale_buf[i] = 0x7F7F;
+        scale_buf[i] = (uint16_t)scale_e8m0 << 8 | scale_e8m0;
     }
+    double sc = ldexp(1.0, 2 * (scale_e8m0 - 127));
 
     load_scale_v0(scale_buf, vlenb);
 
@@ -1060,12 +1080,13 @@ static int test_mxint_operands(int accum_sew,  /* 2=f16/bf16, 4=f32, 8=f64 */
     int fail = 0;
     for (int row = 0; row < M; row++) {
         for (int col = 0; col < M; col++) {
-            double expected_d = (row == 0 && col == 1) ? 1.0 : 0.0;
+            double expected_d = (row == 0 && col == 1) ? sc : 0.0;
             uint64_t expected = int_to_accum_raw(expected_d, accum_sew, altfmt);
             uint64_t got = read_elem(C_dst, row * M + col, accum_sew);
             if (got != expected) {
-                printf("FAIL %s lam=%d: C[%d][%d] got 0x%lx (%g) exp %g\n",
-                       label, lambda, row, col, (unsigned long)got,
+                printf("FAIL %s sc=0x%02x lam=%d: C[%d][%d] got 0x%lx (%g) "
+                       "exp %g\n",
+                       label, scale_e8m0, lambda, row, col, (unsigned long)got,
                        accum_raw_to_double(got, accum_sew, altfmt),
                        expected_d);
                 fail = 1;
@@ -1255,6 +1276,57 @@ int main(int argc, char **argv)
                                "mxint vf8wimmacc I8->F64 sc=2.0");
             tests++;
 
+            /*
+             * ---- Combined scale outside the C format's range ----
+             * The combined E8M0 exponent is applied exactly to the block
+             * sum, which is then rounded to the C format: neither scale
+             * nor their product is converted to it.  A zero block adds
+             * +0 whatever the scale (no inf * 0), and a scale product
+             * outside float32 still gives a normal f64 result.
+             */
+            if (!mxint_only) {
+                fail |= test_mx_fmmacc_in(2, 2, 1, lmul, lambda, vlenb,
+                                          0, 0, 0, 0xFE, 0xFE, 1,
+                                          emit_vfmmacc_mx,
+                                          "mx vfmmacc f16 zero, sc=2^254");
+                fail |= test_mx_fmmacc_in(2, 2, 1, lmul, lambda, vlenb,
+                                          1, 1, 1, 0xFE, 0xFE, 1,
+                                          emit_vfmmacc_mx,
+                                          "mx vfmmacc bf16 zero, sc=2^254");
+                fail |= test_mx_fmmacc_in(4, 4, 1, lmul, lambda, vlenb,
+                                          0, 0, 0, 0xFE, 0xFE, 1,
+                                          emit_vfmmacc_mx,
+                                          "mx vfmmacc f32 zero, sc=2^254");
+                fail |= test_mx_fmmacc_in(2, 1, 2, lmul, lambda, vlenb,
+                                          0, 0, 0, 0x9E, 0x7F, 1,
+                                          emit_vfwmmacc_mx,
+                                          "mx vfwmmacc e4m3->f16 zero, "
+                                          "sc=2^31");
+                fail |= test_mx_fmmacc(8, 4, 2, lmul, lambda, vlenb,
+                                       0, 0, 0, 0xFE, 0xFE,
+                                       emit_vfwmmacc_mx,
+                                       "mx vfwmmacc f32->f64, sc=2^254");
+                fail |= test_mx_fmmacc(8, 4, 2, lmul, lambda, vlenb,
+                                       0, 0, 0, 0x01, 0x01,
+                                       emit_vfwmmacc_mx,
+                                       "mx vfwmmacc f32->f64, sc=2^-252");
+                tests += 6;
+            }
+
+            fail |= test_mxint(2, 1, 2, lmul, lambda, vlenb,
+                               0, 0, 3, 0xFE, 0xFE,
+                               emit_vwmmacc_mx,
+                               "mxint vfwimmacc I8->F16 zero, sc=2^254");
+            fail |= test_mxint(2, 1, 2, lmul, lambda, vlenb,
+                               1, 0, 3, 0xFE, 0xFE,
+                               emit_vwmmacc_mx,
+                               "mxint vfwimmacc I8->BF16 zero, sc=2^254");
+            fail |= test_mxint(4, 1, 4, lmul, lambda, vlenb,
+                               0, 0, 3, 0xFE, 0xFE,
+                               emit_vqwmmacc_mx,
+                               "mxint vfqwimmacc I8->F32 zero, sc=2^254");
+            tests += 3;
+
             /* ---- BS=16 tests ---- */
             /* BS=16 legality: W × LMUL ≤ SEW.
              * For vfqwmmacc (W=4): need 4*LMUL ≤ SEW_val.
@@ -1295,13 +1367,18 @@ int main(int argc, char **argv)
             { 4, 0, emit_v8wmmacc_mx, "mxint operands vf8wimmacc I4->F32" },
             { 8, 0, emit_v8wmmacc_mx, "mxint operands vf8wimmacc I8->F64" },
         };
+        static const uint8_t operand_scales[] = { 0x7F, 0xFE, 0x01 };
         for (int t = 0; t < sizeof(operand_tests) / sizeof(operand_tests[0]);
              t++) {
-            fail |= test_mxint_operands(operand_tests[t].accum_sew, lambda,
-                                        vlenb, operand_tests[t].altfmt,
-                                        operand_tests[t].emit,
-                                        operand_tests[t].label);
-            tests++;
+            for (int sc = 0; sc < sizeof(operand_scales); sc++) {
+                fail |= test_mxint_operands(operand_tests[t].accum_sew,
+                                            lambda, vlenb,
+                                            operand_tests[t].altfmt,
+                                            operand_scales[sc],
+                                            operand_tests[t].emit,
+                                            operand_tests[t].label);
+                tests++;
+            }
         }
     }
 
