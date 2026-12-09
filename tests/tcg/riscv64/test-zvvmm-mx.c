@@ -18,6 +18,9 @@
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
+#include <unistd.h>
+#include <setjmp.h>
+#include <signal.h>
 
 /* --------------------------------------------------------------------
  * Instruction encodings: vs2=v8, vs1=v16, vd=v24, vm=0
@@ -78,6 +81,37 @@ static void emit_vwmmacc_mx(void)  { DO_MACC(INSN_VWMMACC_VV_MX); }
 static void emit_vqwmmacc_mx(void) { DO_MACC(INSN_VQWMMACC_VV_MX); }
 static void emit_vf8wmmacc_mx(void){ DO_MACC(INSN_VF8WMMACC_VV_MX); }
 static void emit_v8wmmacc_mx(void) { DO_MACC(INSN_V8WMMACC_VV_MX); }
+
+/*
+ * SIGILL from the MACC under test.  Only the emit() call runs with
+ * trap_armed set; an illegal instruction anywhere else is a test bug and
+ * aborts the program.
+ */
+static sigjmp_buf trap_env;
+static volatile sig_atomic_t trap_armed;
+
+static void sigill_handler(int sig)
+{
+    if (!trap_armed) {
+        static const char msg[] = "unexpected SIGILL outside the MACC\n";
+        write(2, msg, sizeof(msg) - 1);
+        _exit(2);
+    }
+    trap_armed = 0;
+    siglongjmp(trap_env, 1);
+}
+
+/* Run emit(); return 1 if it raised an illegal-instruction exception. */
+static int emit_traps(emit_fn emit)
+{
+    if (sigsetjmp(trap_env, 1)) {
+        return 1;
+    }
+    trap_armed = 1;
+    emit();
+    trap_armed = 0;
+    return 0;
+}
 
 /* Set vtype using vsetvl with explicit AVL.
  * For MX mode, avl = R * k_eff  so that N = vl/k_eff = R = scale columns. */
@@ -479,8 +513,8 @@ static int test_mx_fmmacc_bs16(int accum_sew, int input_sew, int widening,
         return 0;
     }
 
-    /* BS=16 legality: W × LMUL ≤ SEW (in bytes: widening * lmul ≤ sewb) */
-    if (widening * lmul > accum_sew) {
+    /* BS=16 legality: W × LMUL ≤ SEW, with SEW in bits */
+    if (widening * lmul > accum_sew * 8) {
         return 0;
     }
 
@@ -551,8 +585,11 @@ static int test_mx_fmmacc_bs16(int accum_sew, int input_sew, int widening,
         }
     }
 
-    /* Load tiles with BS=16 vtype */
-    set_macc_vtype_bs16(input_sew, lmul, lambda, altfmt, altfmt_a, altfmt_b,
+    /*
+     * Load tiles with BS=16 vtype at the accumulator SEW: max_vl counts
+     * SEW-wide slots, and each slot holds W input elements.
+     */
+    set_macc_vtype_bs16(accum_sew, lmul, lambda, altfmt, altfmt_a, altfmt_b,
                         max_vl);
     DO_TILE(INSN_VMTL_V16, A_buf, (uint64_t)a_ld);
     DO_TILE(INSN_VMTL_V8,  B_buf, (uint64_t)b_ld);
@@ -564,12 +601,16 @@ static int test_mx_fmmacc_bs16(int accum_sew, int input_sew, int widening,
     set_macc_vtype_bs16(accum_sew, lmul, lambda, altfmt, altfmt_a, altfmt_b,
                         avl);
     DO_VXOR_V24();
-    emit();
+    if (emit_traps(emit)) {
+        printf("FAIL %s e%d->e%d m%d l%d: raised illegal instruction\n",
+               label, input_sew * 8, accum_sew * 8, lmul, lambda);
+        free(A_buf); free(B_buf); free(C_dst); free(scale_buf);
+        return 1;
+    }
 
-    /* Store C */
-    int c_nelem_out = M * R;
+    /* Store C: VL = M * M (full row-major C tile). */
     set_macc_vtype_bs16(accum_sew, lmul, lambda, altfmt, altfmt_a, altfmt_b,
-                        (uint64_t)c_nelem_out);
+                        (uint64_t)c_nelem);
     DO_TILE(INSN_VMTS_V24, C_dst, (uint64_t)c_ld);
 
     /* Reference: with all-1.0 inputs and scale_a*scale_b from e8m0,
@@ -616,7 +657,7 @@ static int test_mxint_bs16(int accum_sew, int input_sew, int widening,
         return 0;
     }
 
-    if (widening * lmul > accum_sew) {
+    if (widening * lmul > accum_sew * 8) {
         return 0;
     }
 
@@ -670,8 +711,8 @@ static int test_mxint_bs16(int accum_sew, int input_sew, int widening,
         }
     }
 
-    /* Load tiles with BS=16 vtype */
-    set_macc_vtype_bs16(input_sew, lmul, lambda, 0, 0, 0, max_vl);
+    /* Load tiles with BS=16 vtype at the accumulator SEW (see above). */
+    set_macc_vtype_bs16(accum_sew, lmul, lambda, altfmt, 0, 0, max_vl);
     DO_TILE(INSN_VMTL_V16, A_buf, (uint64_t)a_ld);
     DO_TILE(INSN_VMTL_V8,  B_buf, (uint64_t)b_ld);
 
@@ -679,11 +720,16 @@ static int test_mxint_bs16(int accum_sew, int input_sew, int widening,
 
     set_macc_vtype_bs16(accum_sew, lmul, lambda, altfmt, 0, 0, avl);
     DO_VXOR_V24();
-    emit();
+    if (emit_traps(emit)) {
+        printf("FAIL %s e%d->e%d m%d l%d: raised illegal instruction\n",
+               label, input_sew * 8, accum_sew * 8, lmul, lambda);
+        free(A_buf); free(B_buf); free(C_dst); free(scale_buf);
+        return 1;
+    }
 
-    int c_nelem_out = M * R;
+    /* Store C: VL = M * M (full row-major C tile). */
     set_macc_vtype_bs16(accum_sew, lmul, lambda, altfmt, 0, 0,
-                        (uint64_t)c_nelem_out);
+                        (uint64_t)c_nelem);
     DO_TILE(INSN_VMTS_V24, C_dst, (uint64_t)c_ld);
 
     /* Reference: each block of 16 gives ip = 16 * a_val * b_val,
@@ -727,19 +773,49 @@ static int test_mxint_bs16(int accum_sew, int input_sew, int widening,
  * any helper that maps K to other register elements: products land in
  * the wrong block and get the wrong scale.  Periodic data can hide this.
  *
- *   X[r][k] = k / 16 + r % 2     (same buffer for A and B; fits E2M1)
- *   scale_s = 2^s                (block s = k / 32)
+ *   X[r][k] = (k / 16 + r % 2) % 5   (same buffer for A and B)
+ *   scale_s = 2^(s % 8)              (block s = k / block_size)
  *   C[i][j] = sum_s scale_s × sum_{k in s} X[i][k] × X[j][k]
+ *
+ * The block-size 16 cases take lambda from VLEN, so K grows with VLEN, up
+ * to 512.  The data stays in range for every K: X fits E2M1 (0 to 4) and
+ * INT4.  With F32 and F64 accumulators every partial sum is an integer
+ * below 2^24 in any order of summation, so C is exact.  The data has
+ * period 5 and the scale period 8 in units of 16 inputs, so two blocks
+ * with the same data and scale are at least 40 blocks apart, which is
+ * more than K holds.  For K <= 64 this is the plain pattern
+ * k / 16 + r % 2 with scale 2^s.
+ *
+ * An F16 accumulator has too little precision for that: there, inputs
+ * from k = 64 on are 0 and their blocks get scale 1, so C stays exact.
+ * (A large scale would also overflow F16, and 0 × inf is NaN.)
  * ==================================================================== */
 
-#define MX_BLOCK_SIZE  32    /* spec block size for bs = 0 */
 #define E8M0_ONE       0x7F  /* 2^0 */
 
-enum in_fmt { IN_INT8, IN_E4M3, IN_E2M1 };
+enum in_fmt { IN_INT8, IN_INT4, IN_E4M3, IN_E2M1 };
 
-static int layout_val(int r, int k)
+/* Whether data fills all of K; with an F16 accumulator, only k < 64. */
+static int layout_dense(int accum_sew)
 {
-    return k / 16 + r % 2;
+    return accum_sew >= 4;
+}
+
+static int layout_val(int r, int k, int dense)
+{
+    if (!dense && k >= 64) {
+        return 0;
+    }
+    return (k / 16 + r % 2) % 5;
+}
+
+/* Scale exponent of block s. */
+static int layout_exp(int s, int block_size, int dense)
+{
+    if (!dense) {
+        return s * block_size < 64 ? s : 0;
+    }
+    return s % 8;
 }
 
 /* E2M1 codes of the integers 0..4 (0, 1.0, 2.0, 3.0, 4.0) */
@@ -748,25 +824,60 @@ static const uint8_t e2m1_int[] = { 0x0, 0x2, 0x4, 0x5, 0x6 };
 /* Store input k of a row-major buffer; 4-bit inputs: even k in low nibble. */
 static void put_input(uint8_t *buf, int idx, enum in_fmt fmt, int v)
 {
-    if (fmt == IN_E2M1) {
-        buf[idx / 2] |= e2m1_int[v] << (4 * (idx % 2));
+    if (fmt == IN_E2M1 || fmt == IN_INT4) {
+        uint8_t nib = fmt == IN_E2M1 ? e2m1_int[v] : v & 0xF;
+        buf[idx / 2] |= nib << (4 * (idx % 2));
         return;
     }
     buf[idx] = fmt == IN_E4M3 ? float_to_e4m3((float)v) : (uint8_t)v;
 }
 
-static int test_ab_layout(int accum_sew, int widening, int lmul, int lambda,
-                          uint64_t vlenb, enum in_fmt fmt,
-                          emit_fn emit, const char *label)
+/* vsetvl with the vtype.bs bit chosen by block_size (32: bs=0, 16: bs=1) */
+static uint64_t set_macc_vtype_blk(int block_size, int sew_bytes, int lmul,
+                                   int lambda, uint64_t avl)
+{
+    if (block_size == 16) {
+        return set_macc_vtype_bs16(sew_bytes, lmul, lambda, 0, 0, 0, avl);
+    }
+    return set_macc_vtype(sew_bytes, lmul, lambda, 0, 0, 0, avl);
+}
+
+/*
+ * Whether run_ab_layout() can run a case.  It needs a legal C group and
+ * more than one scale block.  A legal configuration has S <= R; the trap
+ * cases exceed it on purpose.
+ */
+static int ab_layout_runs(int accum_sew, int widening, int lmul, int lambda,
+                          int block_size, int expect_trap, uint64_t vlenb)
+{
+    int M = vlenb / (accum_sew * lambda);
+    int mul_c = vlenb / (accum_sew * lambda * lambda);
+    int S = lambda * widening * lmul / block_size;
+    int R = lambda * accum_sew / 2;     /* scale pairs per row */
+
+    return mul_c >= 1 && mul_c <= 8 && M >= 1 && S >= 2 &&
+           (expect_trap || S <= R);
+}
+
+/*
+ * Core of the A/B layout and block-size tests.  With expect_trap set, the
+ * MACC must raise an illegal-instruction exception and C is not checked;
+ * otherwise it must not trap and C must match the reference.  A case that
+ * ab_layout_runs() rejects is skipped and counts as a pass.
+ */
+static int run_ab_layout(int accum_sew, int widening, int lmul, int lambda,
+                         int block_size, int expect_trap, uint64_t vlenb,
+                         enum in_fmt fmt, emit_fn emit, const char *label)
 {
     int M = vlenb / (accum_sew * lambda);
     int mul_c = vlenb / (accum_sew * lambda * lambda);
     int K = lambda * widening * lmul;
-    int S = K / MX_BLOCK_SIZE;
+    int S = K / block_size;
     int R = lambda * accum_sew / 2;     /* scale pairs per row */
+    int dense = layout_dense(accum_sew);
 
-    /* Need a legal C group and more than one scale block. */
-    if (mul_c < 1 || mul_c > 8 || M < 1 || S < 2 || S > R) {
+    if (!ab_layout_runs(accum_sew, widening, lmul, lambda, block_size,
+                        expect_trap, vlenb)) {
         return 0;
     }
 
@@ -777,39 +888,57 @@ static int test_ab_layout(int accum_sew, int widening, int lmul, int lambda,
 
     for (int r = 0; r < M; r++) {
         for (int k = 0; k < K; k++) {
-            put_input(X, r * K + k, fmt, layout_val(r, k));
+            put_input(X, r * K + k, fmt, layout_val(r, k, dense));
         }
     }
 
-    /* pair at v0[r*R + s]: scale_A (low) = 2^s, scale_B (high) = 1. */
+    /* pair at v0[r*R + s]: scale_A (low) = 2^layout_exp(s), scale_B = 1. */
     for (int r = 0; r < M; r++) {
-        for (int s = 0; s < S; s++) {
-            scale_buf[r * R + s] = (uint16_t)E8M0_ONE << 8 | (E8M0_ONE + s);
+        for (int s = 0; s < S && s < R; s++) {
+            int e = layout_exp(s, block_size, dense);
+
+            scale_buf[r * R + s] = (uint16_t)E8M0_ONE << 8 | (E8M0_ONE + e);
         }
     }
     load_scale_v0(scale_buf, vlenb);
 
-    /* Load A and B: M rows of lambda*lmul SEW slots = K inputs each. */
-    uint64_t vl = (uint64_t)M * lambda * lmul;
-    set_macc_vtype(accum_sew, lmul, lambda, 0, 0, 0, vl);
-    DO_TILE(INSN_VMTL_V8,  X, (uint64_t)lambda * lmul);
-    DO_TILE(INSN_VMTL_V16, X, (uint64_t)lambda * lmul);
+    /* Zero all mul_c registers of C; LMUL may be smaller than mul_c. */
+    set_macc_vtype_blk(block_size, accum_sew, mul_c, lambda, (uint64_t)M * M);
     DO_VXOR_V24();
 
-    /* N = vl / (lambda*lmul) = M output columns. */
-    emit();
+    /* Load A and B: M rows of lambda*lmul SEW slots = K inputs each. */
+    uint64_t vl = (uint64_t)M * lambda * lmul;
+    set_macc_vtype_blk(block_size, accum_sew, lmul, lambda, vl);
+    DO_TILE(INSN_VMTL_V8,  X, (uint64_t)lambda * lmul);
+    DO_TILE(INSN_VMTL_V16, X, (uint64_t)lambda * lmul);
 
-    /* Store C with the C group geometry: LMUL = mul_c, LD = M. */
-    set_macc_vtype(accum_sew, mul_c, lambda, 0, 0, 0, (uint64_t)M * M);
-    DO_TILE(INSN_VMTS_V24, C, (uint64_t)M);
+    /* N = vl / (lambda*lmul) = M output columns. */
+    int trapped = emit_traps(emit);
 
     int fail = 0;
+    if (trapped != expect_trap) {
+        printf("FAIL %s m%d l%d bs%d: %s\n", label, lmul, lambda, block_size,
+               trapped ? "raised illegal instruction"
+                       : "did not raise illegal instruction");
+        fail = 1;
+    }
+    if (trapped || expect_trap) {
+        free(X); free(C); free(scale_buf);
+        return fail;
+    }
+
+    /* Store C with the C group geometry: LMUL = mul_c, LD = M. */
+    set_macc_vtype_blk(block_size, accum_sew, mul_c, lambda, (uint64_t)M * M);
+    DO_TILE(INSN_VMTS_V24, C, (uint64_t)M);
+
     for (int i = 0; i < M; i++) {
         for (int j = 0; j < M; j++) {
             double ref = 0;
             for (int k = 0; k < K; k++) {
-                double scale = ldexp(1.0, k / MX_BLOCK_SIZE);
-                ref += scale * layout_val(i, k) * layout_val(j, k);
+                double scale = ldexp(1.0, layout_exp(k / block_size,
+                                                      block_size, dense));
+                ref += scale * layout_val(i, k, dense) *
+                       layout_val(j, k, dense);
             }
 
             uint64_t exp = int_to_accum_raw(ref, accum_sew, 0);
@@ -817,8 +946,8 @@ static int test_ab_layout(int accum_sew, int widening, int lmul, int lambda,
             if (got == exp) {
                 continue;
             }
-            printf("FAIL %s m%d l%d K=%d: C[%d][%d] got %.6g exp %.6g\n",
-                   label, lmul, lambda, K, i, j,
+            printf("FAIL %s m%d l%d bs%d K=%d: C[%d][%d] got %.6g exp %.6g\n",
+                   label, lmul, lambda, block_size, K, i, j,
                    accum_raw_to_double(got, accum_sew, 0), ref);
             fail = 1;
         }
@@ -826,6 +955,50 @@ static int test_ab_layout(int accum_sew, int widening, int lmul, int lambda,
 
     free(X); free(C); free(scale_buf);
     return fail;
+}
+
+static int test_ab_layout(int accum_sew, int widening, int lmul, int lambda,
+                          uint64_t vlenb, enum in_fmt fmt,
+                          emit_fn emit, const char *label)
+{
+    return run_ab_layout(accum_sew, widening, lmul, lambda, 32, 0, vlenb,
+                         fmt, emit, label);
+}
+
+/*
+ * ====================================================================
+ * Block size 16 legality: W × LMUL ≤ SEW, with SEW in bits
+ *
+ * With bs = 1 and vm = 0 the instruction is illegal when W × LMUL > SEW.
+ * The cases sit on both sides of the bound given in the spec table
+ * "Maximum LMUL imposed by block size 16": the largest legal LMUL must
+ * run and give the right result with 16-element blocks, and the next
+ * LMUL must raise an illegal-instruction exception.  A bound computed
+ * with SEW in bytes, or with the vsew encoding, rejects every legal case
+ * below.
+ *
+ * Lambda is not fixed: each case takes the smallest lambda for which
+ * run_ab_layout() can run it at the current VLEN, so every case runs at
+ * every VLEN.  A case for which no lambda fits is reported as a failure.
+ * ====================================================================
+ */
+
+static int test_bs16_legality(int accum_sew, int widening, int lmul,
+                              uint64_t vlenb, enum in_fmt fmt,
+                              emit_fn emit, const char *label)
+{
+    int expect_trap = widening * lmul > accum_sew * 8;
+
+    for (int lambda = 1; lambda <= 64; lambda *= 2) {
+        if (ab_layout_runs(accum_sew, widening, lmul, lambda, 16,
+                           expect_trap, vlenb)) {
+            return run_ab_layout(accum_sew, widening, lmul, lambda, 16,
+                                 expect_trap, vlenb, fmt, emit, label);
+        }
+    }
+    printf("FAIL %s m%d bs16: no lambda gives a legal C group at VLEN %d\n",
+           label, lmul, (int)vlenb * 8);
+    return 1;
 }
 
 /* ====================================================================
@@ -911,6 +1084,10 @@ int main(int argc, char **argv)
      * Zvvfmmmx and the integer types, but no Zvvfmm FP type.
      */
     int mxint_only = argc > 1 && strcmp(argv[1], "mxint") == 0;
+
+    struct sigaction sa = { .sa_handler = sigill_handler };
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGILL, &sa, NULL);
 
     /* Detect VLENB via the vlenb CSR (VLEN/8 in bytes). */
     uint64_t vlenb;
@@ -1143,6 +1320,53 @@ int main(int argc, char **argv)
     fail |= test_ab_layout(8, 8, 8, 1, vlenb, IN_INT8, emit_v8wmmacc_mx,
                            "layout vf8wimmacc I8->F64");
     tests += 2;
+
+    /*
+     * Block size 16: W × LMUL ≤ SEW (bits).  test_bs16_legality() picks
+     * lambda from VLEN, so that each case has a legal C group and uses two
+     * or more 16-element blocks.
+     */
+    static const struct {
+        int accum_sew, widening, lmul;
+        enum in_fmt fmt;
+        int mxint;              /* also runs in "mxint" mode */
+        emit_fn emit;
+        const char *label;
+    } bs16_tests[] = {
+        /* FP: max LMUL = SEW / W */
+        { 2, 2, 8, IN_E4M3, 0, emit_vfwmmacc_mx,
+          "bs16 vfwmmacc e4m3->f16" },
+        { 4, 4, 8, IN_E4M3, 0, emit_vfqwmmacc_mx,
+          "bs16 vfqwmmacc e4m3->f32" },
+        { 4, 8, 4, IN_E2M1, 0, emit_vf8wmmacc_mx,
+          "bs16 vf8wmmacc e2m1->f32" },
+        { 4, 8, 8, IN_E2M1, 0, emit_vf8wmmacc_mx,
+          "bs16 vf8wmmacc e2m1->f32" },         /* 64 > 32: illegal */
+        /* MXINT */
+        { 2, 2, 8, IN_INT8, 1, emit_vwmmacc_mx,
+          "bs16 vfwimmacc I8->F16" },
+        { 4, 4, 8, IN_INT8, 1, emit_vqwmmacc_mx,
+          "bs16 vfqwimmacc I8->F32" },
+        { 2, 4, 4, IN_INT4, 1, emit_vqwmmacc_mx,
+          "bs16 vfqwimmacc I4->F16" },
+        { 2, 4, 8, IN_INT4, 1, emit_vqwmmacc_mx,
+          "bs16 vfqwimmacc I4->F16" },          /* 32 > 16: illegal */
+        { 4, 8, 4, IN_INT4, 1, emit_v8wmmacc_mx,
+          "bs16 vf8wimmacc I4->F32" },
+        { 4, 8, 8, IN_INT4, 1, emit_v8wmmacc_mx,
+          "bs16 vf8wimmacc I4->F32" },          /* 64 > 32: illegal */
+    };
+    for (int t = 0; t < sizeof(bs16_tests) / sizeof(bs16_tests[0]); t++) {
+        if (mxint_only && !bs16_tests[t].mxint) {
+            continue;
+        }
+        fail |= test_bs16_legality(bs16_tests[t].accum_sew,
+                                   bs16_tests[t].widening, bs16_tests[t].lmul,
+                                   vlenb,
+                                   bs16_tests[t].fmt, bs16_tests[t].emit,
+                                   bs16_tests[t].label);
+        tests++;
+    }
 
     if (fail) {
         printf("FAILED\n");

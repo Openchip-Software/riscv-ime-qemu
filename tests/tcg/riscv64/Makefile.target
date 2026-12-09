@@ -64,6 +64,11 @@ test-zvvmm-mx: CFLAGS += -march=rv64gcv -Wno-unused-function
 test-zvvmm-mx: LDFLAGS += -static -lm
 run-test-zvvmm-mx: QEMU_OPTS += -cpu rv64,v=true,vlen=256,x-zvvm=true,zfbfmin=true,zvfbfa=true,x-zvvfmmmx=true
 
+TESTS += test-zvvmm-illegal
+test-zvvmm-illegal: CFLAGS += -march=rv64gcv
+test-zvvmm-illegal: LDFLAGS += -static
+run-test-zvvmm-illegal: QEMU_OPTS += -cpu rv64,v=true,vlen=256,x-zvvm=true,x-zvvfmmmx=true
+
 # Again without Zvfbfa: the BF16 and OFP8 accumulators select their format
 # with vtype.altfmt, which the IME types make writable on their own.
 run-test-zvvmm-fp-nozvfbfa: QEMU_OPTS += -cpu rv64,v=true,vlen=256,x-zvvm=true,zfbfmin=true,zvfbfa=false,x-zvfofp8min=true
@@ -82,3 +87,11 @@ run-test-zvvmm-mx-int: QEMU_OPTS += -cpu rv64,v=true,vlen=256,x-zvvmm=true,x-zvv
 run-test-zvvmm-mx-int: test-zvvmm-mx
 	$(call run-test, $@, $(QEMU) $(QEMU_OPTS) $< mxint)
 EXTRA_RUNS += run-test-zvvmm-mx-int
+
+# Again at every other VLEN: the tile shape, the lambda of the block-size
+# 16 cases and K change with VLEN. The VLEN comes from the target name.
+ZVVMM_MX_VLENS = 128 512 1024 2048 4096 8192 16384 32768 65536
+ZVVMM_MX_CPU = rv64,v=true,x-zvvm=true,zfbfmin=true,zvfbfa=true,x-zvvfmmmx=true,vlen=
+run-test-zvvmm-mx-vlen%: test-zvvmm-mx
+	$(call run-test, $@, $(QEMU) $(QEMU_OPTS) -cpu $(ZVVMM_MX_CPU)$* $<)
+EXTRA_RUNS += $(foreach v,$(ZVVMM_MX_VLENS),run-test-zvvmm-mx-vlen$(v))
