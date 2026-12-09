@@ -17,6 +17,11 @@ tests += {
     'cflags': ['-nostdlib'],
     'qemu_args': ['-cpu', 'rv64,c=false'],
   },
+  # vlm.v and vsm.v move ceil(vl/8) bytes: 256 at VLEN = 2048 with e8/m8.
+  'test-vlm-vsm.c': {
+    'cflags': ['-march=rv64gcv'],
+    'qemu_args': ['-cpu', 'rv64,v=true,vlen=2048'],
+  },
   'test-zvvmtls.c': {
     'cflags': ['-march=rv64gcv'],
     'qemu_args': ['-cpu', 'rv64,v=true,vlen=256,x-zvvm=true'],
@@ -100,6 +105,13 @@ foreach vlen : ['128', '512', '1024', '2048', '4096', '8192', '16384', '32768',
     },
   }
 endforeach
+
+tests += {
+  'test-vlm-vsm.c': {
+    'test_name': 'test-vlm-vsm-16384',
+    'qemu_args': ['-cpu', 'rv64,v=true,vlen=16384'],
+  },
+}
 
 if 'qemu-riscv64' in emulators
   tcg_tests += {
