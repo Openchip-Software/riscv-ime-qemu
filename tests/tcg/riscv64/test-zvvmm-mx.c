@@ -1211,7 +1211,7 @@ static int test_nan_scale(int accum_sew, int widening, int lmul, int lambda,
  * The exponents of the two scales are added as integers and applied
  * exactly to the block sum; neither scale nor their product is rounded,
  * and combining them raises no flags.  Every A and B input is `in` and
- * every scale pair is (scale_a, scale_b), so each element of C, zero
+ * every scale pair is (scale_a, scale_b), so each element of C, c_init
  * before the instruction, must become `expect`.  The scale products used
  * here cannot be represented in float32 or in the C format, although all
  * but the overflowing result can.
@@ -1221,6 +1221,7 @@ static int test_nan_scale(int accum_sew, int widening, int lmul, int lambda,
 static int test_exact_scale(int accum_sew, int widening, int lmul, int lambda,
                             int altfmt, int in_bytes, uint16_t in,
                             uint8_t scale_a, uint8_t scale_b,
+                            uint64_t c_init,
                             uint64_t expect, uint64_t expect_fflags,
                             uint64_t vlenb, emit_fn emit, const char *label)
 {
@@ -1251,9 +1252,12 @@ static int test_exact_scale(int accum_sew, int widening, int lmul, int lambda,
     }
     load_scale_v0(scale_buf, vlenb);
 
-    /* Zero all mul_c registers of C. */
+    /* Set every element of C to c_init. */
+    for (int e = 0; e < M * M; e++) {
+        write_elem(C, e, accum_sew, c_init);
+    }
     set_macc_vtype(accum_sew, mul_c, lambda, altfmt, 0, 0, (uint64_t)M * M);
-    DO_VXOR_V24();
+    DO_TILE(INSN_VMTL_V24, C, (uint64_t)M);
 
     /* M rows of lambda*lmul SEW slots; N = M output columns. */
     set_macc_vtype(accum_sew, lmul, lambda, altfmt, 0, 0,
@@ -1701,10 +1705,106 @@ int main(int argc, char **argv)
                                  scale_tests[t].altfmt,
                                  scale_tests[t].in_bytes, scale_tests[t].in,
                                  scale_tests[t].scale_a,
-                                 scale_tests[t].scale_b,
+                                 scale_tests[t].scale_b, 0,
                                  scale_tests[t].expect,
                                  scale_tests[t].expect_fflags, vlenb,
                                  scale_tests[t].emit, scale_tests[t].label);
+        tests++;
+    }
+
+    /*
+     * Each group is one sub-dot-product of W = 2 products (G = 1).  Its
+     * exact sum, scaled, is rounded to the C format and then added to C,
+     * with two roundings, not fused into one (rnd = frm).  Every input is
+     * 16, so each group sum is 2 * 16 * 16 = 2^9.  The cases differ from
+     * a fused add, or from one rounding per block, only when a scaled sum
+     * overflows or underflows the C format and C is not zero.
+     */
+    static const struct {
+        int lambda;
+        uint8_t scale_a, scale_b;
+        uint16_t c_init, expect;
+        uint64_t expect_fflags;
+        const char *label;
+    } round_add_tests[] = {
+        /*
+         * lambda 1, one group, exponent 7: 2^16 rounds to +inf (OF, NX),
+         * and -65504 + inf = +inf.  A fused add would give 32 (0x5000).
+         * Only VLEN 128 has a legal C group for lambda 1.
+         */
+        { 1, 0x82, 0x83, 0xFBFF, 0x7C00, 0x05,
+          "round-add vfwmmacc e4m3->f16 overflow" },
+        /*
+         * lambda 2, two groups in one block, exponent 6: each group adds
+         * 2^15 exactly, -65504 + 32768 + 32768 = 32.  Rounding the block
+         * sum 2^16 instead would give +inf (OF, NX).
+         */
+        { 2, 0x82, 0x82, 0xFBFF, 0x5000, 0x00,
+          "round-add vfwmmacc e4m3->f16 per group" },
+        /*
+         * lambda 2, exponent -36: each group gives 2^-27, which rounds to
+         * +0 (UF, NX), and C stays 2^-14.  A fused add would raise NX only.
+         */
+        { 2, 0x6D, 0x6D, 0x0400, 0x0400, 0x03,
+          "round-add vfwmmacc e4m3->f16 underflow" },
+    };
+    for (int t = 0; !mxint_only &&
+         t < sizeof(round_add_tests) / sizeof(round_add_tests[0]); t++) {
+        fail |= test_exact_scale(2, 2, 1, round_add_tests[t].lambda, 0, 1,
+                                 0x58,
+                                 round_add_tests[t].scale_a,
+                                 round_add_tests[t].scale_b,
+                                 round_add_tests[t].c_init,
+                                 round_add_tests[t].expect,
+                                 round_add_tests[t].expect_fflags, vlenb,
+                                 emit_vfwmmacc_mx, round_add_tests[t].label);
+        tests++;
+    }
+
+    /*
+     * The W products of a group are summed exactly, and C is updated once
+     * per group, not once per block.  Rounding after each product in the
+     * C format, with one update per block, gives the values in brackets.
+     */
+    static const struct {
+        int lambda, lmul;
+        uint16_t in;
+        uint8_t scale_a, scale_b;
+        uint16_t c_init, expect;
+        uint64_t expect_fflags;
+        const char *label;
+    } group_tests[] = {
+        /*
+         * 448 * 448 = 200704 is above the F16 range, but a group scaled
+         * by 2^-10, 2 * 200704 * 2^-10 = 392, is not: two groups give
+         * C = 784.  [+inf]
+         */
+        { 2, 1, 0x7E, 0x7A, 0x7A, 0x0000, 0x6220, 0x00,
+          "group vfwmmacc e4m3->f16 product above F16" },
+        /*
+         * Each group adds 2 to 4096, half an ULP: the tie rounds to 4096
+         * every time (NX).  [4100 or 4104, exact]  With lambda 1, G must
+         * be 1, and the two groups are in two LMUL=1 steps.  Only VLEN
+         * 128 has a legal C group for lambda 1.
+         */
+        { 1, 2, 0x38, 0x7F, 0x7F, 0x6C00, 0x6C00, 0x01,
+          "group vfwmmacc e4m3->f16 per LMUL=1 step" },
+        { 2, 1, 0x38, 0x7F, 0x7F, 0x6C00, 0x6C00, 0x01,
+          "group vfwmmacc e4m3->f16 per group" },
+        { 2, 2, 0x38, 0x7F, 0x7F, 0x6C00, 0x6C00, 0x01,
+          "group vfwmmacc e4m3->f16 per group, LMUL 2" },
+    };
+    for (int t = 0; !mxint_only &&
+         t < sizeof(group_tests) / sizeof(group_tests[0]); t++) {
+        fail |= test_exact_scale(2, 2, group_tests[t].lmul,
+                                 group_tests[t].lambda, 0, 1,
+                                 group_tests[t].in,
+                                 group_tests[t].scale_a,
+                                 group_tests[t].scale_b,
+                                 group_tests[t].c_init,
+                                 group_tests[t].expect,
+                                 group_tests[t].expect_fflags, vlenb,
+                                 emit_vfwmmacc_mx, group_tests[t].label);
         tests++;
     }
 
