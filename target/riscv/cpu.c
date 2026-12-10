@@ -2084,7 +2084,8 @@ static const PropertyInfo prop_zvvm_lambda = {
 
 /*
  * zvvm-rnd: the rnd parameter of the IME floating-point accumulation
- * model, for every (SEW, W, lambda), with G = 1 and psm = 0.
+ * model, for every (SEW, W, lambda), with G = 1 and psm = 0.  It applies
+ * to the unscaled (vm=1) and microscaled (vm=0) forms alike.
  *   xct: C = round_frm(C + S), the default, as the spec prefers
  *   rto: C = round_frm(C + round_rto(S))
  *   frm: C = round_frm(C + round_frm(S))

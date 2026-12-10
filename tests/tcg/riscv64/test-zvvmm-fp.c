@@ -179,10 +179,23 @@ static float f16_to_float(uint16_t h)
     return bits_to_f32(bits);
 }
 
-/* float → f16 (round to nearest even, for small integers: exact) */
-static uint16_t float_to_f16(float f)
+/*
+ * f rounded to mbits fraction bits, to nearest, ties to even.  For the
+ * finite normal values of the test; the encoders below handle the range.
+ */
+static float round_mbits(float f, int mbits)
 {
     uint32_t bits = f32_to_bits(f);
+    int drop = 23 - mbits;
+
+    bits += (1u << (drop - 1)) - 1 + ((bits >> drop) & 1);
+    return bits_to_f32(bits & ~((1u << drop) - 1));
+}
+
+/* float → f16, rounded to nearest even */
+static uint16_t float_to_f16(float f)
+{
+    uint32_t bits = f32_to_bits(round_mbits(f, 10));
     uint32_t sign = (bits >> 31) & 1;
     int32_t  exp  = ((bits >> 23) & 0xff) - 127 + 15;
     uint32_t mant = (bits >> 13) & 0x3ff;
@@ -204,11 +217,11 @@ static float bf16_to_float(uint16_t b)
     return bits_to_f32(bits);
 }
 
-/* float → bf16: truncate lower 16 bits (exact for small integers) */
+/* float → bf16, rounded to nearest even; the test values are finite */
 static uint16_t float_to_bf16(float f)
 {
     uint32_t bits = f32_to_bits(f);
-    return (uint16_t)(bits >> 16);
+    return (uint16_t)((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16);
 }
 
 /* FP8 E4M3: sign(1) exp(4) mantissa(3), bias=7 */
@@ -240,7 +253,7 @@ static float e4m3_to_float(uint8_t v)
 
 static uint8_t float_to_e4m3(float f)
 {
-    uint32_t bits = f32_to_bits(f);
+    uint32_t bits = f32_to_bits(round_mbits(f, 3));
     uint32_t sign = (bits >> 31) & 1;
     int32_t  exp  = ((bits >> 23) & 0xff) - 127 + 7;
     uint32_t mant = (bits >> 20) & 0x7;
@@ -281,7 +294,7 @@ static float e5m2_to_float(uint8_t v)
 
 static uint8_t float_to_e5m2(float f)
 {
-    uint32_t bits = f32_to_bits(f);
+    uint32_t bits = f32_to_bits(round_mbits(f, 2));
     uint32_t sign = (bits >> 31) & 1;
     int32_t  exp  = ((bits >> 23) & 0xff) - 127 + 15;
     uint32_t mant = (bits >> 21) & 0x3;
@@ -484,14 +497,12 @@ static int test_vfmmacc(int sew, int lmul, int lambda, uint64_t vlenb,
                 double b_val = fp_raw_to_double(b_raw, sew, altfmt_b);
                 acc += a_val * b_val;
                 /*
-                 * For FP8: round accumulator to target precision after each
-                 * FMA step, matching the hardware behavior where each
-                 * c_elem = fma(a, b, c_elem) is rounded to the accum format.
+                 * W = 1: every product is one sub-dot-product, and C is
+                 * rounded to the accumulator format after each.  The
+                 * products and sums of these inputs are exact in double.
                  */
-                if (sew == 1) {
-                    uint64_t r = double_to_fp_raw(acc, sew, altfmt);
-                    acc = fp_raw_to_double(r, sew, altfmt);
-                }
+                uint64_t r = double_to_fp_raw(acc, sew, altfmt);
+                acc = fp_raw_to_double(r, sew, altfmt);
             }
 
             int flat = row * M + col;
@@ -797,10 +808,13 @@ static int test_vfwmmacc_fp4(int lmul, int lambda, uint64_t vlenb,
     DO_MACC(INSN_VFWMMACC_VV);
     DO_TILE(INSN_VMTS_V16, C_dst, (uint64_t)linesize);
 
-    /* Reference: accumulate 1.0×1.0 with per-step FP8 rounding */
+    /*
+     * Reference: each sub-dot-product of two 1.0 x 1.0 products adds 2 to
+     * C, rounded to FP8 once.
+     */
     double ref_acc = 0.0;
-    for (int k = 0; k < k_eff; k++) {
-        ref_acc += 1.0;
+    for (int k = 0; k < k_eff; k += 2) {
+        ref_acc += 2.0;
         uint64_t r = double_to_fp_raw(ref_acc, accum_sew, altfmt);
         ref_acc = fp_raw_to_double(r, accum_sew, altfmt);
     }
@@ -880,10 +894,13 @@ static int test_vfqwmmacc_fp4(int lmul, int lambda, uint64_t vlenb,
     DO_MACC(INSN_VFQWMMACC_VV);
     DO_TILE(INSN_VMTS_V16, C_dst, (uint64_t)linesize_c);
 
-    /* Reference: k_eff products of 1.0×1.0 accumulated in f16/bf16 */
+    /*
+     * Reference: each sub-dot-product of four 1.0 x 1.0 products adds 4
+     * to C, rounded to f16/bf16 once.
+     */
     double ref_acc = 0.0;
-    for (int k = 0; k < k_eff; k++) {
-        ref_acc += 1.0;
+    for (int k = 0; k < k_eff; k += 4) {
+        ref_acc += 4.0;
         uint64_t r = double_to_fp_raw(ref_acc, accum_sew, altfmt);
         ref_acc = fp_raw_to_double(r, accum_sew, altfmt);
     }
