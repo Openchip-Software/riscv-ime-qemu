@@ -1224,14 +1224,9 @@ static int test_nan_scale(int accum_sew, int widening, int lmul, int lambda,
  */
 
 /* As test_exact_scale(), with altfmt_a and altfmt_b for the A and B types. */
-static int test_exact_scale_ab(int accum_sew, int widening, int lmul,
-                               int lambda, int altfmt, int altfmt_a,
-                               int altfmt_b, int in_bytes, uint16_t in,
-                               uint8_t scale_a, uint8_t scale_b,
-                               uint64_t c_init,
-                               uint64_t expect, uint64_t expect_fflags,
-                               uint64_t vlenb, emit_fn emit,
-                               const char *label)
+/* 1 if lambda gives a legal C group and a scale pair for every block */
+static int exact_scale_legal(int accum_sew, int widening, int lmul,
+                             int lambda, uint64_t vlenb)
 {
     int M = vlenb / (accum_sew * lambda);
     int mul_c = vlenb / (accum_sew * lambda * lambda);
@@ -1239,19 +1234,30 @@ static int test_exact_scale_ab(int accum_sew, int widening, int lmul,
     int S = (K + 31) / 32;              /* bs = 0: 32-element blocks */
     int R = lambda * accum_sew / 2;     /* scale pairs per row */
 
-    /* Need a legal C group and a scale pair for every block. */
-    if (mul_c < 1 || mul_c > 8 || M < 1 || S > R) {
-        return 0;
-    }
+    return mul_c >= 1 && mul_c <= 8 && M >= 1 && S <= R;
+}
 
-    size_t ab_bytes = (size_t)vlenb * lmul;     /* one A or B group */
-    uint8_t  *X = malloc(ab_bytes);
+/*
+ * Load X as both A and B, every scale as scale_a and scale_b, and every
+ * element of C as c_init; run emit and check each element of C and the
+ * flags.  X holds one A or B group: M rows of lambda * lmul SEW slots.
+ */
+static int run_exact_scale(int accum_sew, int widening, int lmul,
+                           int lambda, int altfmt, int altfmt_a,
+                           int altfmt_b, const uint8_t *X,
+                           uint8_t scale_a, uint8_t scale_b,
+                           uint64_t c_init,
+                           uint64_t expect, uint64_t expect_fflags,
+                           uint64_t vlenb, emit_fn emit, const char *label)
+{
+    int M = vlenb / (accum_sew * lambda);
+    int mul_c = vlenb / (accum_sew * lambda * lambda);
+    int K = lambda * widening * lmul;
+    int S = (K + 31) / 32;              /* bs = 0: 32-element blocks */
+    int R = lambda * accum_sew / 2;     /* scale pairs per row */
+
     uint8_t  *C = calloc((size_t)M * (size_t)M, (size_t)accum_sew);
     uint16_t *scale_buf = calloc(vlenb / 2, sizeof(uint16_t));
-
-    for (size_t b = 0; b < ab_bytes; b += in_bytes) {
-        write_elem(X, b / in_bytes, in_bytes, in);
-    }
 
     for (int r = 0; r < M; r++) {
         for (int s = 0; s < S; s++) {
@@ -1300,7 +1306,66 @@ static int test_exact_scale_ab(int accum_sew, int widening, int lmul,
         }
     }
 
-    free(X); free(C); free(scale_buf);
+    free(C); free(scale_buf);
+    return fail;
+}
+
+static int test_exact_scale_ab(int accum_sew, int widening, int lmul,
+                               int lambda, int altfmt, int altfmt_a,
+                               int altfmt_b, int in_bytes, uint16_t in,
+                               uint8_t scale_a, uint8_t scale_b,
+                               uint64_t c_init,
+                               uint64_t expect, uint64_t expect_fflags,
+                               uint64_t vlenb, emit_fn emit,
+                               const char *label)
+{
+    if (!exact_scale_legal(accum_sew, widening, lmul, lambda, vlenb)) {
+        return 0;
+    }
+
+    size_t ab_bytes = (size_t)vlenb * lmul;     /* one A or B group */
+    uint8_t *X = malloc(ab_bytes);
+
+    for (size_t b = 0; b < ab_bytes; b += in_bytes) {
+        write_elem(X, b / in_bytes, in_bytes, in);
+    }
+
+    int fail = run_exact_scale(accum_sew, widening, lmul, lambda, altfmt,
+                               altfmt_a, altfmt_b, X, scale_a, scale_b,
+                               c_init, expect, expect_fflags, vlenb, emit,
+                               label);
+    free(X);
+    return fail;
+}
+
+/*
+ * vfwmmacc F32 -> F64 with scale 2^0.  The first group of each row has
+ * the products big * big and 2^-149 * 2^-149, so its exact sum S spans
+ * about 500 bits; every other input is zero.  lambda is the least one
+ * with a legal C group.
+ */
+static int test_wide_sum(uint32_t big, uint64_t c_init, uint64_t expect,
+                         uint64_t expect_fflags, uint64_t vlenb,
+                         const char *label)
+{
+    int lambda = 1;
+
+    while (!exact_scale_legal(8, 2, 1, lambda, vlenb)) {
+        lambda *= 2;
+    }
+
+    int M = vlenb / (8 * lambda);
+    uint8_t *X = calloc(vlenb, 1);
+
+    for (int r = 0; r < M; r++) {
+        write_elem(X, r * lambda * 2, 4, big);
+        write_elem(X, r * lambda * 2 + 1, 4, 1);
+    }
+
+    int fail = run_exact_scale(8, 2, 1, lambda, 0, 0, 0, X, 0x7F, 0x7F,
+                               c_init, expect, expect_fflags, vlenb,
+                               emit_vfwmmacc_mx, label);
+    free(X);
     return fail;
 }
 
@@ -2044,6 +2109,45 @@ int main(int argc, char **argv)
                                    vlenb,
                                    bs16_tests[t].fmt, bs16_tests[t].emit,
                                    bs16_tests[t].label);
+        tests++;
+    }
+
+    /*
+     * A wide F32 -> F64 group sum S with C far below or far above it.
+     * With rnd = xct, C is added to S exactly; these sums once ran past
+     * the accumulator.  expect[] and expect_fflags[] are indexed xct,
+     * rto, frm.
+     */
+    static const struct {
+        uint32_t big;
+        uint64_t c_init, expect[3];
+        uint64_t expect_fflags[3];
+        const char *label;
+    } wide_sum_tests[] = {
+        /*
+         * S = 2^200 + 2^-298, C = 2^-1074.  xct: 2^200.  rto: S rounds
+         * to odd, 2^200 + 2^148.  frm: 2^200.  All NX.
+         */
+        { 0x71800000, 0x0000000000000001ull,
+          { 0x4C70000000000000ull, 0x4C70000000000001ull,
+            0x4C70000000000000ull }, { 0x01, 0x01, 0x01 },
+          "wide sum vfwmmacc f32->f64, C below" },
+        /*
+         * S = (2^128 - 2^104)^2 + 2^-298, C = 2^350: 2^350, NX.  With
+         * xct, C goes in 648 bits above the smallest product.
+         */
+        { 0x7F7FFFFF, 0x55D0000000000000ull,
+          { 0x55D0000000000000ull, 0x55D0000000000000ull,
+            0x55D0000000000000ull }, { 0x01, 0x01, 0x01 },
+          "wide sum vfwmmacc f32->f64, C above" },
+    };
+    for (int t = 0; !mxint_only &&
+         t < sizeof(wide_sum_tests) / sizeof(wide_sum_tests[0]); t++) {
+        fail |= test_wide_sum(wide_sum_tests[t].big,
+                              wide_sum_tests[t].c_init,
+                              wide_sum_tests[t].expect[rnd],
+                              wide_sum_tests[t].expect_fflags[rnd], vlenb,
+                              wide_sum_tests[t].label);
         tests++;
     }
 
