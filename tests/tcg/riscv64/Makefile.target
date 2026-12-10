@@ -106,3 +106,16 @@ ZVVMM_MX_CPU = rv64,v=true,x-zvvm=true,zfbfmin=true,zvfbfa=true,x-zvvfmmmx=true,
 run-test-zvvmm-mx-vlen%: test-zvvmm-mx
 	$(call run-test, $@, $(QEMU) $(QEMU_OPTS) -cpu $(ZVVMM_MX_CPU)$* $<)
 EXTRA_RUNS += $(foreach v,$(ZVVMM_MX_VLENS),run-test-zvvmm-mx-vlen$(v))
+
+# Each zvvm-rnd value, at VLEN 128 (the only VLEN with a lambda 1 F16 C
+# group) and 256. The test selects its expected values from the argument.
+# The target name is run-test-zvvmm-mx-rnd-<rnd>-<vlen>.
+ZVVMM_MX_RNDS = xct rto frm
+ZVVMM_COMMA := ,
+zvvmm_rnd = $(firstword $(subst -, ,$*))
+zvvmm_vlen = $(lastword $(subst -, ,$*))
+run-test-zvvmm-mx-rnd-%: test-zvvmm-mx
+	$(call run-test, $@, $(QEMU) $(QEMU_OPTS) \
+	    -cpu $(ZVVMM_MX_CPU)$(zvvmm_vlen)$(ZVVMM_COMMA)zvvm-rnd=$(zvvmm_rnd) \
+	    $< rnd=$(zvvmm_rnd))
+EXTRA_RUNS += $(foreach r,$(ZVVMM_MX_RNDS),$(foreach v,128 256,run-test-zvvmm-mx-rnd-$(r)-$(v)))

@@ -1299,10 +1299,28 @@ static int test_exact_scale(int accum_sew, int widening, int lmul, int lambda,
 int main(int argc, char **argv)
 {
     /*
-     * With "mxint" as the argument, run only the MXINT tests. They need
+     * With "mxint" as an argument, run only the MXINT tests. They need
      * Zvvfmmmx and the integer types, but no Zvvfmm FP type.
+     * "rnd=xct", "rnd=rto" or "rnd=frm" gives the zvvm-rnd value of the
+     * CPU, to select the expected values; the default is xct.
      */
-    int mxint_only = argc > 1 && strcmp(argv[1], "mxint") == 0;
+    enum { RND_XCT, RND_RTO, RND_FRM } rnd = RND_XCT;
+    int mxint_only = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "mxint") == 0) {
+            mxint_only = 1;
+        } else if (strcmp(argv[i], "rnd=xct") == 0) {
+            rnd = RND_XCT;
+        } else if (strcmp(argv[i], "rnd=rto") == 0) {
+            rnd = RND_RTO;
+        } else if (strcmp(argv[i], "rnd=frm") == 0) {
+            rnd = RND_FRM;
+        } else {
+            printf("unknown argument %s\n", argv[i]);
+            return 1;
+        }
+    }
 
     struct sigaction sa = { .sa_handler = sigill_handler };
     sigemptyset(&sa.sa_mask);
@@ -1713,39 +1731,50 @@ int main(int argc, char **argv)
     }
 
     /*
-     * Each group is one sub-dot-product of W = 2 products (G = 1).  Its
-     * exact sum, scaled, is rounded to the C format and then added to C,
-     * with two roundings, not fused into one (rnd = frm).  Every input is
-     * 16, so each group sum is 2 * 16 * 16 = 2^9.  The cases differ from
-     * a fused add, or from one rounding per block, only when a scaled sum
-     * overflows or underflows the C format and C is not zero.
+     * Each group is one sub-dot-product of W = 2 products (G = 1), and
+     * its scaled exact sum S updates C as zvvm-rnd selects:
+     *
+     *   xct: C = round(C + S)
+     *   rto: C = round(C + round_to_odd(S))
+     *   frm: C = round(C + round(S))
+     *
+     * Every input is 16, so each group sum is 2 * 16 * 16 = 2^9.  The
+     * modes differ only when the rounding of S is inexact and C is not
+     * zero.  expect[] and expect_fflags[] are indexed xct, rto, frm.
      */
     static const struct {
         int lambda;
         uint8_t scale_a, scale_b;
-        uint16_t c_init, expect;
-        uint64_t expect_fflags;
+        uint16_t c_init, expect[3];
+        uint64_t expect_fflags[3];
         const char *label;
     } round_add_tests[] = {
         /*
-         * lambda 1, one group, exponent 7: 2^16 rounds to +inf (OF, NX),
-         * and -65504 + inf = +inf.  A fused add would give 32 (0x5000).
+         * lambda 1, one group, exponent 7: S = 2^16, C = -65504.
+         * xct: 32 exactly.  rto: S becomes 65504 (OF, NX), C + 65504 = +0.
+         * frm: S becomes +inf (OF, NX), C + inf = +inf.
          * Only VLEN 128 has a legal C group for lambda 1.
          */
-        { 1, 0x82, 0x83, 0xFBFF, 0x7C00, 0x05,
+        { 1, 0x82, 0x83, 0xFBFF, { 0x5000, 0x0000, 0x7C00 },
+          { 0x00, 0x05, 0x05 },
           "round-add vfwmmacc e4m3->f16 overflow" },
         /*
          * lambda 2, two groups in one block, exponent 6: each group adds
-         * 2^15 exactly, -65504 + 32768 + 32768 = 32.  Rounding the block
-         * sum 2^16 instead would give +inf (OF, NX).
+         * 2^15 exactly, -65504 + 32768 + 32768 = 32, in every mode.
+         * Rounding the block sum 2^16 instead would give +inf (OF, NX).
          */
-        { 2, 0x82, 0x82, 0xFBFF, 0x5000, 0x00,
+        { 2, 0x82, 0x82, 0xFBFF, { 0x5000, 0x5000, 0x5000 },
+          { 0x00, 0x00, 0x00 },
           "round-add vfwmmacc e4m3->f16 per group" },
         /*
-         * lambda 2, exponent -36: each group gives 2^-27, which rounds to
-         * +0 (UF, NX), and C stays 2^-14.  A fused add would raise NX only.
+         * lambda 2, exponent -36: each group has S = 2^-27, below the
+         * least F16 subnormal 2^-24, and C = 2^-14.
+         * xct: 2^-14 + 2^-27 rounds to 2^-14 (NX), twice.
+         * rto: S becomes 2^-24 (UF, NX), C = 2^-14 + 2 * 2^-24 (0x0402).
+         * frm: S becomes +0 (UF, NX), C stays 2^-14.
          */
-        { 2, 0x6D, 0x6D, 0x0400, 0x0400, 0x03,
+        { 2, 0x6D, 0x6D, 0x0400, { 0x0400, 0x0402, 0x0400 },
+          { 0x01, 0x03, 0x03 },
           "round-add vfwmmacc e4m3->f16 underflow" },
     };
     for (int t = 0; !mxint_only &&
@@ -1755,8 +1784,8 @@ int main(int argc, char **argv)
                                  round_add_tests[t].scale_a,
                                  round_add_tests[t].scale_b,
                                  round_add_tests[t].c_init,
-                                 round_add_tests[t].expect,
-                                 round_add_tests[t].expect_fflags, vlenb,
+                                 round_add_tests[t].expect[rnd],
+                                 round_add_tests[t].expect_fflags[rnd], vlenb,
                                  emit_vfwmmacc_mx, round_add_tests[t].label);
         tests++;
     }
