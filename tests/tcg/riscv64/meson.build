@@ -111,6 +111,22 @@ foreach vlen : ['128', '512', '1024', '2048', '4096', '8192', '16384', '32768',
   }
 endforeach
 
+# Each zvvm-rnd value, at VLEN 128 (the only VLEN with a lambda 1 F16 C
+# group) and 256. The test selects its expected values from the argument.
+foreach rnd : ['xct', 'rto', 'frm']
+  foreach vlen : ['128', '256']
+    tests += {
+      'test-zvvmm-mx.c': {
+        'test_name': 'test-zvvmm-mx-rnd-' + rnd + '-' + vlen,
+        'qemu_args': ['-cpu', 'rv64,v=true,x-zvvm=true,zfbfmin=true,' +
+                      'zvfbfa=true,x-zvvfmmmx=true,vlen=' + vlen +
+                      ',zvvm-rnd=' + rnd],
+        'wrapper': [prog_run_with_args, 'rnd=' + rnd, '--'],
+      },
+    }
+  endforeach
+endforeach
+
 tests += {
   'test-vlm-vsm.c': {
     'test_name': 'test-vlm-vsm-16384',

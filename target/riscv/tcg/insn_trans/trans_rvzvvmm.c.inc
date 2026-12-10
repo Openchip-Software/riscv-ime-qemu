@@ -133,14 +133,16 @@ static void tile_ab_regoffset(uint32_t row, uint32_t k, uint32_t lambda,
  * (microscaling).  For each output element (i,j) and each block, the
  * combined E8M0 scale pair is read from v0 (16-bit: scale_A=[7:0],
  * scale_B=[15:8]).  Every group of the block is one sub-dot-product of
- * W products (G = 1, psm = 0, rnd = frm):
+ * W products (G = 1, psm = 0, rnd = zvvm-rnd):
  *
- *   S = exact sum of the W products of the group
- *   *c_ptr = round(*c_ptr + round(S * 2^scale_exp))
+ *   S = exact sum of the W products of the group, times 2^scale_exp
+ *   xct: *c_ptr = round(*c_ptr + S)
+ *   rto: *c_ptr = round(*c_ptr + round_to_odd(S))
+ *   frm: *c_ptr = round(*c_ptr + round(S))
  *
- * FA, FB: MXF_* formats of the A and B elements.  TS: suffix of the C
- * format (e4m3, e5m2, f16, bf16, f32, f64) that selects the mx_*_TS
- * helpers.
+ * FA, FB: mx_*_to_f64 conversions of the A and B elements.  TS: suffix
+ * of the C format (e4m3, e5m2, f16, bf16, f32, f64) that selects the
+ * mx_*_TS helpers.
  */
 #define GEN_ZVVMM_VFMMACC_VV_MX(NAME, TD, T1, FA, FB, TS)              \
     void HELPER(NAME)(void *vd, void *v0, void *vs1,                    \
@@ -159,6 +161,7 @@ static void tile_ab_regoffset(uint32_t row, uint32_t k, uint32_t lambda,
     const uint8_t  lmul = 1 << vext_lmul(desc);                        \
     const uint8_t  bs = FIELD_EX64(env->vtype, VTYPE, BS);             \
     float_status *fs = &env->fp_status;                                 \
+    const int rnd = riscv_cpu_cfg(env)->zvvm_rnd;                       \
                                                                         \
     const uint16_t k_eff = lambda * lmul * widening;                    \
     const uint16_t M = vlenb / (sewb * lambda);                         \
@@ -224,10 +227,8 @@ static void tile_ab_regoffset(uint32_t row, uint32_t k, uint32_t lambda,
                         b[w] = ((T1 *)(vs2 + regoff * vlenb))           \
                                 [ELEM_H(elemoff, sizeof(T1))];          \
                     }                                                   \
-                    MXSum sum = mx_group_sum(FA, FB, a, b, widening,    \
-                                             scale_exp, fs);            \
-                    c_elem = mx_add_##TS(c_elem,                        \
-                                         mx_round_##TS(&sum, fs), fs);  \
+                    c_elem = mx_update_##TS(FA, FB, a, b, widening,     \
+                                            scale_exp, c_elem, rnd, fs); \
                 }                                                       \
             }                                                           \
             *c_elem_ptr = c_elem;                                       \
@@ -256,6 +257,7 @@ static void tile_ab_regoffset(uint32_t row, uint32_t k, uint32_t lambda,
     const uint8_t  lmul = 1 << vext_lmul(desc);                        \
     const uint8_t  bs = FIELD_EX64(env->vtype, VTYPE, BS);             \
     float_status *fs = &env->fp_status;                                 \
+    const int rnd = riscv_cpu_cfg(env)->zvvm_rnd;                       \
                                                                         \
     const uint16_t k_eff = lambda * lmul * widening;                    \
     const uint16_t M = vlenb / (sewb * lambda);                         \
@@ -316,10 +318,10 @@ static void tile_ab_regoffset(uint32_t row, uint32_t k, uint32_t lambda,
                         b[w] = EXTB(vs2, vlenb, j, k0 + w, lambda,      \
                                     widening);                          \
                     }                                                   \
-                    MXSum sum = mx_group_sum(MXF_E2M1, MXF_E2M1, a, b,  \
-                                             widening, scale_exp, fs);  \
-                    c_elem = mx_add_##TS(c_elem,                        \
-                                         mx_round_##TS(&sum, fs), fs);  \
+                    c_elem = mx_update_##TS(mx_e2m1_to_f64,             \
+                                            mx_e2m1_to_f64, a, b,       \
+                                            widening, scale_exp,        \
+                                            c_elem, rnd, fs);           \
                 }                                                       \
             }                                                           \
             *c_elem_ptr = c_elem;                                       \
@@ -349,10 +351,13 @@ static uint8_t float32_to_e4m3_with_nan(float32 v, float_status *fs)
  * The combined scale stays an integer exponent: neither scale nor their
  * product is converted to a floating-point format, so it cannot overflow
  * or underflow and raises no flags.  It is applied exactly to the sum of
- * each group (FP inputs) or block (integer inputs), which is then rounded
- * once to the C format and added to C:
+ * each group (FP inputs) or block (integer inputs).  The scaled sum of a
+ * block of integers is rounded once to the C format and added to C:
  *
  *   C = round(C + round(sum * 2^scale_exp))
+ *
+ * The scaled sum of a group of FP products updates C as zvvm-rnd
+ * selects, see mx_update_*().
  *
  * The helpers below are selected by the C format suffix TS.
  */
@@ -366,55 +371,78 @@ static inline int mx_scale_exp(uint16_t pa, uint16_t pb)
     return (int)(pa & 0xFF) + (int)(pb >> 8) - 2 * 127;
 }
 
-/* Default NaN of the C format, for an E8M0 NaN scale. */
-static inline uint8_t mx_nan_e4m3(float_status *fs)
+/*
+ * A copy of fs with no flags raised, for a step whose flags are dropped
+ * or passed on selectively.
+ */
+static inline void mx_status_begin(float_status *s, const float_status *fs)
 {
-    return float32_to_e4m3_with_nan(float32_default_nan(fs), fs);
+    *s = *fs;
+    set_float_exception_flags(0, s);
 }
 
-static inline uint8_t mx_nan_e5m2(float_status *fs)
+/* As mx_status_begin(), with round-to-odd. */
+static inline void mx_rto_begin(float_status *s, const float_status *fs)
 {
-    return float32_to_float8_e5m2(float32_default_nan(fs), false, fs);
-}
-
-static inline uint16_t mx_nan_f16(float_status *fs)
-{
-    return float16_default_nan(fs);
-}
-
-static inline uint16_t mx_nan_bf16(float_status *fs)
-{
-    return bfloat16_default_nan(fs);
-}
-
-static inline uint32_t mx_nan_f32(float_status *fs)
-{
-    return float32_default_nan(fs);
-}
-
-static inline uint64_t mx_nan_f64(float_status *fs)
-{
-    return float64_default_nan(fs);
+    mx_status_begin(s, fs);
+    set_float_rounding_mode(float_round_to_odd, s);
 }
 
 /*
- * Exact group sum (psm = 0) of the floating-point MX forms.
- *
- * A group is one sub-dot-product: the W products a[k] * b[k] of
- * consecutive k.  Each product and their sum are exact; only special
- * values raise a flag (NV for a signaling NaN input, 0 * inf and
- * inf - inf).  The combined E8M0 exponent is then applied exactly, and
- * the value is rounded once to the C format with frm by mx_round_*().
- *
- * The rounding goes through float128: the exact scaled sum is truncated
- * to 113 bits with round-to-odd (a sticky bit in the last place).  113
- * bits are more than 2p + 2 for every C format (p <= 53), so rounding
- * that value to the C format gives the same result and the same flags
- * as rounding the exact value.
+ * Every element format of the MX forms converts to float64 exactly, so
+ * the inputs and C reach the exact sum through softfloat's conversions.
+ * A signaling NaN raises NV in s.  The OFP8 NaNs are quiet, but softfloat
+ * takes an E5M2 NaN whose leading fraction bit is clear for signaling, so
+ * the OFP8 conversions drop their flags; they raise no other.
  */
-enum {
-    MXF_E2M1, MXF_E4M3, MXF_E5M2, MXF_F16, MXF_BF16, MXF_F32, MXF_F64,
-};
+typedef float64 mx_to_f64_fn(uint64_t v, float_status *s);
+
+static float64 mx_e2m1_to_f64(uint64_t v, float_status *s)
+{
+    return float16_to_float64(float4_e2m1_to_float16(v, s), true, s);
+}
+
+/*
+ * The only E4M3 NaN, S.1111.111, is quiet for softfloat unless
+ * e4m3_nan_is_snan is set, which this target never does.  The copy keeps
+ * E4M3 like E5M2, so that the OFP8 NaN rule is in these two functions.
+ */
+static float64 mx_e4m3_to_f64(uint64_t v, float_status *s)
+{
+    float_status q = *s;
+
+    return float8_e4m3_to_float64(v, &q);
+}
+
+static float64 mx_e5m2_to_f64(uint64_t v, float_status *s)
+{
+    float_status q = *s;
+
+    return float8_e5m2_to_float64(v, &q);
+}
+
+static float64 mx_f16_to_f64(uint64_t v, float_status *s)
+{
+    return float16_to_float64(v, true, s);
+}
+
+static float64 mx_bf16_to_f64(uint64_t v, float_status *s)
+{
+    return bfloat16_to_float64(v, s);
+}
+
+static float64 mx_f32_to_f64(uint64_t v, float_status *s)
+{
+    return float32_to_float64(v, s);
+}
+
+static float64 mx_f64_to_f64(uint64_t v, float_status *s)
+{
+    if (float64_is_signaling_nan(v, s)) {
+        float_raise(float_flag_invalid, s);
+    }
+    return v;
+}
 
 /* Largest W of a floating-point MX form (vf8wmmacc). */
 #define MX_GROUP_MAX 8
@@ -434,50 +462,38 @@ typedef struct {
     int e;
 } MXProd;
 
-/* Decode one input element; *nv is set for a signaling NaN. */
-static void mx_decode(int fmt, uint64_t v, int *cls, bool *sign,
-                      uint64_t *m, int *e, bool *nv)
+/*
+ * Decode one element as its sign, its class and, when finite, m * 2^e
+ * with m odd or zero.  Of the flags of the conversion, only NV is kept,
+ * in *nv.
+ */
+static void mx_decode(mx_to_f64_fn *to_f64, uint64_t v, int *cls,
+                      bool *sign, uint64_t *m, int *e, bool *nv,
+                      const float_status *fs)
 {
-    static const struct {
-        uint8_t ebits, mbits;
-    } f[] = {
-        [MXF_E2M1] = { 2, 1 },  [MXF_E4M3] = { 4, 3 },
-        [MXF_E5M2] = { 5, 2 },  [MXF_F16]  = { 5, 10 },
-        [MXF_BF16] = { 8, 7 },  [MXF_F32]  = { 8, 23 },
-        [MXF_F64]  = { 11, 52 },
-    };
-    const int eb = f[fmt].ebits, mb = f[fmt].mbits;
-    const int bias = (1 << (eb - 1)) - 1;
-    const uint64_t frac = extract64(v, 0, mb);
-    const uint64_t exp = extract64(v, mb, eb);
-    const uint64_t exp_max = (1u << eb) - 1;
+    float_status s;
+    uint64_t d, frac;
+    int exp;
 
-    *sign = extract64(v, mb + eb, 1);
-    *cls = MXV_FIN;
-    if (fmt == MXF_E4M3) {
-        /* E4M3 has no infinity and one NaN encoding, S.1111.111. */
-        if (exp == exp_max && frac == MAKE_64BIT_MASK(0, mb)) {
-            *cls = MXV_NAN;
-            return;
-        }
-    } else if (fmt != MXF_E2M1 && exp == exp_max) {
-        if (frac == 0) {
-            *cls = MXV_INF;
-            return;
-        }
-        *cls = MXV_NAN;
-        /* OFP8 NaNs are quiet. */
-        if (fmt != MXF_E5M2 && !extract64(frac, mb - 1, 1)) {
-            *nv = true;
-        }
+    mx_status_begin(&s, fs);
+    d = float64_val(to_f64(v, &s));
+    *nv |= get_float_exception_flags(&s) & float_flag_invalid;
+
+    frac = extract64(d, 0, 52);
+    exp = extract64(d, 52, 11);
+    *sign = extract64(d, 63, 1);
+    if (exp == 0x7ff) {
+        *cls = frac ? MXV_NAN : MXV_INF;
         return;
     }
-    if (exp == 0) {
-        *m = frac;
-        *e = 1 - bias - mb;
-    } else {
-        *m = frac | (1ull << mb);
-        *e = (int)exp - bias - mb;
+    *cls = MXV_FIN;
+    *m = exp ? frac | BIT_ULL(52) : frac;
+    *e = (exp ? exp : 1) - 1075;
+    if (*m) {
+        int tz = ctz64(*m);
+
+        *m >>= tz;
+        *e += tz;
     }
 }
 
@@ -511,6 +527,101 @@ static void mx_acc_add(uint64_t *acc, const MXProd *p, int shift)
     }
 }
 
+static void mx_acc_neg(uint64_t *acc)
+{
+    uint64_t carry = 1;
+
+    for (int i = 0; i < MX_ACC_LIMBS; i++) {
+        acc[i] = ~acc[i] + carry;
+        carry = carry && acc[i] == 0;
+    }
+}
+
+/* Bit index of the leading one of a non-negative accumulator, or -1. */
+static int mx_acc_msb(const uint64_t *acc)
+{
+    for (int i = MX_ACC_LIMBS - 1; i >= 0; i--) {
+        if (acc[i]) {
+            return i * 64 + 63 - clz64(acc[i]);
+        }
+    }
+    return -1;
+}
+
+/* Bit index of the trailing one of a nonzero accumulator. */
+static int mx_acc_lsb(const uint64_t *acc)
+{
+    int i = 0;
+
+    while (!acc[i]) {
+        i++;
+    }
+    return i * 64 + ctz64(acc[i]);
+}
+
+static void mx_acc_shl(uint64_t *acc, int n)
+{
+    const int idx = n / 64, sh = n % 64;
+
+    for (int i = MX_ACC_LIMBS - 1; i >= 0; i--) {
+        uint64_t v = i >= idx ? acc[i - idx] << sh : 0;
+
+        if (sh && i > idx) {
+            v |= acc[i - idx - 1] >> (64 - sh);
+        }
+        acc[i] = v;
+    }
+}
+
+/*
+ * Add sign * m * 2^lo exactly to the nonzero sum acc * 2^base (rnd = xct).
+ * lo is relative to the scale, like base.
+ *
+ * When one term is below the 113-bit window of the other, only its sign
+ * matters to the round-to-odd value: it is replaced by one bit, 2^4 below
+ * that window, which keeps the accumulator small.  That needs the larger
+ * term to fit in the window, which C (53 bits) always does.  S does too
+ * for the 8-bit and 4-bit inputs of the MX forms; a wider S is added
+ * exactly.
+ */
+static void mx_acc_add_c(uint64_t *acc, int *base, bool sign, uint64_t m,
+                         int lo)
+{
+    uint64_t mag[MX_ACC_LIMBS];
+    MXProd t = { .cls = MXV_FIN, .sign = sign, .lo = m };
+    const int hi = lo + 63 - clz64(m);
+    const bool s_neg = acc[MX_ACC_LIMBS - 1] >> 63;
+
+    memcpy(mag, acc, sizeof(mag));
+    if (s_neg) {
+        mx_acc_neg(mag);
+    }
+    const int s_hi = *base + mx_acc_msb(mag);
+    const int s_lo = *base + mx_acc_lsb(mag);
+
+    if (hi > s_hi + 116) {
+        /* |S| < 2^(hi - 116) */
+        MXProd st = { .cls = MXV_FIN, .sign = s_neg, .lo = 1 };
+
+        memset(acc, 0, sizeof(mag));
+        *base = hi - 120;
+        mx_acc_add(acc, &st, 0);
+        mx_acc_add(acc, &t, lo - *base);
+        return;
+    }
+    if (s_hi > hi + 116 && s_hi - s_lo <= 112) {
+        /* |C| < 2^(s_hi - 116) */
+        t.lo = 1;
+        lo = s_hi - 120;
+    }
+    if (lo < *base) {
+        g_assert(s_hi - lo + 2 < MX_ACC_LIMBS * 64);
+        mx_acc_shl(acc, *base - lo);
+        *base = lo;
+    }
+    mx_acc_add(acc, &t, lo - *base);
+}
+
 /* The 64 bits [pos, pos + 64) of the accumulator; pos may be negative. */
 static uint64_t mx_acc_get64(const uint64_t *acc, int pos)
 {
@@ -526,8 +637,30 @@ static uint64_t mx_acc_get64(const uint64_t *acc, int pos)
     return r;
 }
 
-static MXSum mx_group_sum(int fa, int fb, const uint64_t *a,
-                          const uint64_t *b, int n, int scale_exp,
+/*
+ * Exact group sum (psm = 0) of the floating-point MX forms.
+ *
+ * A group is one sub-dot-product: the W products a[k] * b[k] of
+ * consecutive k.  Each product and their sum are exact; only special
+ * values raise a flag (NV for a signaling NaN input, 0 * inf and
+ * inf - inf).  The combined E8M0 exponent is then applied exactly, and
+ * the value is treated as zvvm-rnd selects (see mx_update_*()).  With
+ * rnd = xct, C is one more exact term of the sum (fp_add_internal), so
+ * that round(C + S) is the only rounding.
+ *
+ * The rounding goes through float128: the exact scaled sum is truncated
+ * to 113 bits with round-to-odd (a sticky bit in the last place).  113
+ * bits are more than 2p + 2 for every C format (p <= 53), so rounding
+ * that value to the C format, in any rounding mode, gives the same result
+ * and the same flags as rounding the exact value.
+ *
+ * mx_group_sum() returns the exact sum of the n products a[k] * b[k],
+ * times 2^scale_exp.  With fc set (rnd = xct), it adds the C value c,
+ * which fc converts.
+ */
+static MXSum mx_group_sum(mx_to_f64_fn *fa, mx_to_f64_fn *fb,
+                          const uint64_t *a, const uint64_t *b, int n,
+                          int scale_exp, mx_to_f64_fn *fc, uint64_t c,
                           float_status *fs)
 {
     MXProd p[MX_GROUP_MAX];
@@ -543,8 +676,8 @@ static MXSum mx_group_sum(int fa, int fb, const uint64_t *a,
         bool sa, sb;
         uint64_t ma = 0, mb = 0;
 
-        mx_decode(fa, a[k], &ca, &sa, &ma, &ea, &nv);
-        mx_decode(fb, b[k], &cb, &sb, &mb, &eb, &nv);
+        mx_decode(fa, a[k], &ca, &sa, &ma, &ea, &nv, fs);
+        mx_decode(fb, b[k], &cb, &sb, &mb, &eb, &nv, fs);
         p[k].sign = sa ^ sb;
         if (ca == MXV_NAN || cb == MXV_NAN) {
             p[k].cls = MXV_NAN;
@@ -584,6 +717,26 @@ static MXSum mx_group_sum(int fa, int fb, const uint64_t *a,
             r.sign = p[k].sign;
         }
     }
+
+    /* C + S (fp_add_internal): C is an IEEE 754 operand of the add. */
+    int cc = MXV_FIN, ce = 0;
+    bool cs = false;
+    uint64_t cm = 0;
+
+    if (fc) {
+        mx_decode(fc, c, &cc, &cs, &cm, &ce, &nv, fs);
+        if (r.cls == MXV_NAN || cc == MXV_NAN) {
+            r.cls = MXV_NAN;
+        } else if (cc == MXV_INF) {
+            if (r.cls == MXV_INF && r.sign != cs) {
+                r.cls = MXV_NAN;            /* inf - inf */
+                nv = true;
+            } else {
+                r.cls = MXV_INF;
+                r.sign = cs;
+            }
+        }
+    }
     if (nv) {
         float_raise(float_flag_invalid, fs);
     }
@@ -601,34 +754,40 @@ static MXSum mx_group_sum(int fa, int fb, const uint64_t *a,
             mx_acc_add(acc, &p[k], p[k].e - base);
         }
     }
+
+    /*
+     * An exact zero keeps the sign of zero terms that all have the same
+     * sign; otherwise it is +0, or -0 when rounding down (IEEE 754 6.3).
+     */
+    const bool rdn = get_float_rounding_mode(fs) == float_round_down;
+    bool z_sign = zeros_agree ? zero_sign : rdn;
+
+    if (fc && cm) {
+        /* Nonzero C: C + S is zero only if they cancel. */
+        if (mx_acc_msb(acc) < 0) {
+            base = ce - scale_exp;
+            mx_acc_add(acc, &(MXProd){ .sign = cs, .lo = cm }, 0);
+        } else {
+            mx_acc_add_c(acc, &base, cs, cm, ce - scale_exp);
+        }
+        z_sign = rdn;
+    } else if (fc && cs != z_sign) {
+        z_sign = rdn;                       /* zero C of the other sign */
+    }
+
     r.sign = acc[MX_ACC_LIMBS - 1] >> 63;
     if (r.sign) {
-        uint64_t carry = 1;
-
-        for (int i = 0; i < MX_ACC_LIMBS; i++) {
-            acc[i] = ~acc[i] + carry;
-            carry = carry && acc[i] == 0;
-        }
+        mx_acc_neg(acc);
     }
 
-    int top = MX_ACC_LIMBS - 1;
-    while (top >= 0 && !acc[top]) {
-        top--;
-    }
-    if (top < 0) {
-        /*
-         * An exact zero keeps the sign of zero products that all have
-         * the same sign; otherwise it is +0, or -0 when rounding down
-         * (IEEE 754 6.3).
-         */
-        r.sign = zeros_agree ? zero_sign
-                 : get_float_rounding_mode(fs) == float_round_down;
+    const int msb = mx_acc_msb(acc);
+    if (msb < 0) {
+        r.sign = z_sign;
         r.v = make_float128((uint64_t)r.sign << 63, 0);
         return r;
     }
 
     /* Leading one at bit msb; keep 113 bits, round to odd. */
-    const int msb = top * 64 + 63 - clz64(acc[top]);
     const int lo_pos = msb - 112;
     const int biased = msb + base + scale_exp + 0x3fff;
     uint64_t frac_lo = mx_acc_get64(acc, lo_pos);
@@ -655,62 +814,68 @@ static MXSum mx_group_sum(int fa, int fb, const uint64_t *a,
  */
 static float64 mx_sum_to_f64_rto(const MXSum *s, float_status *fs)
 {
-    float_status rto = *fs;
+    float_status rto;
 
     if (s->cls == MXV_INF) {
         return float64_set_sign(float64_infinity, s->sign);
     }
-    set_float_rounding_mode(float_round_to_odd, &rto);
+    mx_rto_begin(&rto, fs);
     return float128_to_float64(s->v, &rto);
 }
 
-static float32 mx_sum_to_f32_rto(const MXSum *s, float_status *fs)
+/* There is no conversion from float64 to OFP8: go through float32. */
+static float32 mx_f64_to_f32_rto(float64 v, float_status *fs)
 {
-    float_status rto = *fs;
+    float_status rto;
 
-    set_float_rounding_mode(float_round_to_odd, &rto);
-    return float64_to_float32(mx_sum_to_f64_rto(s, fs), &rto);
+    mx_rto_begin(&rto, fs);
+    return float64_to_float32(v, &rto);
 }
 
-/* round(S) to the C format with frm: the only rounding of S. */
-static inline uint8_t mx_round_e4m3(const MXSum *s, float_status *fs)
-{
-    if (s->cls == MXV_NAN) {
-        return mx_nan_e4m3(fs);
-    }
-    return float32_to_e4m3_with_nan(mx_sum_to_f32_rto(s, fs), fs);
+/* round(v) to the C format with fs, from a round-to-odd float64. */
+#define MX_FROM_F64_E4M3(v, fs) \
+    float32_to_e4m3_with_nan(mx_f64_to_f32_rto(v, fs), fs)
+#define MX_FROM_F64_E5M2(v, fs) \
+    float32_to_float8_e5m2(mx_f64_to_f32_rto(v, fs), false, fs)
+#define MX_FROM_F64_F16(v, fs)   float64_to_float16(v, true, fs)
+#define MX_FROM_F64_BF16(v, fs)  float64_to_bfloat16(v, fs)
+#define MX_FROM_F64_F32(v, fs)   float64_to_float32(v, fs)
+
+/*
+ * mx_nan_TS:   the default NaN of C format TS, for an E8M0 NaN scale.
+ * mx_round_TS: round(S) to C format TS, in the rounding mode of fs.
+ */
+#define GEN_MX_NAN(TS, TD, FROM_F64)                                    \
+static inline TD mx_nan_##TS(float_status *fs)                          \
+{                                                                       \
+    return FROM_F64(float64_default_nan(fs), fs);                       \
 }
 
-static inline uint8_t mx_round_e5m2(const MXSum *s, float_status *fs)
-{
-    if (s->cls == MXV_NAN) {
-        return mx_nan_e5m2(fs);
-    }
-    return float32_to_float8_e5m2(mx_sum_to_f32_rto(s, fs), false, fs);
+#define GEN_MX_ROUND(TS, TD, FROM_F64)                                  \
+static inline TD mx_round_##TS(const MXSum *s, float_status *fs)        \
+{                                                                       \
+    if (s->cls == MXV_NAN) {                                            \
+        return mx_nan_##TS(fs);                                         \
+    }                                                                   \
+    return FROM_F64(mx_sum_to_f64_rto(s, fs), fs);                      \
 }
 
-static inline uint16_t mx_round_f16(const MXSum *s, float_status *fs)
-{
-    if (s->cls == MXV_NAN) {
-        return mx_nan_f16(fs);
-    }
-    return float64_to_float16(mx_sum_to_f64_rto(s, fs), true, fs);
-}
+GEN_MX_NAN(e4m3, uint8_t, MX_FROM_F64_E4M3)
+GEN_MX_NAN(e5m2, uint8_t, MX_FROM_F64_E5M2)
+GEN_MX_NAN(f16, uint16_t, MX_FROM_F64_F16)
+GEN_MX_NAN(bf16, uint16_t, MX_FROM_F64_BF16)
+GEN_MX_NAN(f32, uint32_t, MX_FROM_F64_F32)
 
-static inline uint16_t mx_round_bf16(const MXSum *s, float_status *fs)
-{
-    if (s->cls == MXV_NAN) {
-        return mx_nan_bf16(fs);
-    }
-    return float64_to_bfloat16(mx_sum_to_f64_rto(s, fs), fs);
-}
+GEN_MX_ROUND(e4m3, uint8_t, MX_FROM_F64_E4M3)
+GEN_MX_ROUND(e5m2, uint8_t, MX_FROM_F64_E5M2)
+GEN_MX_ROUND(f16, uint16_t, MX_FROM_F64_F16)
+GEN_MX_ROUND(bf16, uint16_t, MX_FROM_F64_BF16)
+GEN_MX_ROUND(f32, uint32_t, MX_FROM_F64_F32)
 
-static inline uint32_t mx_round_f32(const MXSum *s, float_status *fs)
+/* F64 C: the round-to-odd value is the float128 itself. */
+static inline uint64_t mx_nan_f64(float_status *fs)
 {
-    if (s->cls == MXV_NAN) {
-        return mx_nan_f32(fs);
-    }
-    return float64_to_float32(mx_sum_to_f64_rto(s, fs), fs);
+    return float64_default_nan(fs);
 }
 
 static inline uint64_t mx_round_f64(const MXSum *s, float_status *fs)
@@ -724,60 +889,98 @@ static inline uint64_t mx_round_f64(const MXSum *s, float_status *fs)
     return float128_to_float64(s->v, fs);
 }
 
-/* round(c + s) in the C format; OFP8 has no add, s * 1.0 is exact. */
+/*
+ * round(c + s) for an OFP8 C.  OFP8 has no add, and s * 1.0 is exact.
+ * A NaN C gives the default NaN.  C is classified by the same conversion
+ * as the inputs: float8_e5m2_muladd() would raise NV for an E5M2 NaN C
+ * whose leading fraction bit is clear, but the OFP8 NaNs are quiet.  s is
+ * never a signaling NaN: it is a rounded group sum.
+ */
 #define MX_ONE_E4M3  0x38
 #define MX_ONE_E5M2  0x3C
 
-static inline uint8_t mx_add_e4m3(uint8_t c, uint8_t s, float_status *fs)
+static inline uint8_t mx_ofp8_add_e4m3(uint8_t c, uint8_t s, float_status *fs)
 {
+    if (float64_is_any_nan(mx_e4m3_to_f64(c, fs))) {
+        return mx_nan_e4m3(fs);
+    }
     return float8_e4m3_muladd(s, MX_ONE_E4M3, c, 0, fs);
 }
 
-static inline uint8_t mx_add_e5m2(uint8_t c, uint8_t s, float_status *fs)
+static inline uint8_t mx_ofp8_add_e5m2(uint8_t c, uint8_t s, float_status *fs)
 {
+    if (float64_is_any_nan(mx_e5m2_to_f64(c, fs))) {
+        return mx_nan_e5m2(fs);
+    }
     return float8_e5m2_muladd(s, MX_ONE_E5M2, c, 0, fs);
 }
 
-static inline uint16_t mx_add_f16(uint16_t c, uint16_t s, float_status *fs)
-{
-    return float16_add(c, s, fs);
+/*
+ * The update of C by one group, as zvvm-rnd selects:
+ *
+ *   xct: C = round(C + S)                   one rounding, with frm
+ *   rto: C = round(C + round_to_odd(S))
+ *   frm: C = round(C + round(S))
+ *
+ * round_to_odd(S) raises the flags of that conversion; it overflows to
+ * the largest finite value (E4M3: NaN, as every E4M3 overflow).
+ *
+ * TO_F64 converts an element of C format TS.  ADD is the function that
+ * computes round(c + s) in that format; mx_add_TS() calls it, and so do
+ * the MXINT helpers.
+ */
+#define GEN_MX_UPDATE(TS, TD, TO_F64, ADD)                              \
+static inline TD mx_add_##TS(TD c, TD s, float_status *fs)              \
+{                                                                       \
+    return ADD(c, s, fs);                                               \
+}                                                                       \
+                                                                        \
+static inline TD mx_round_rto_##TS(const MXSum *s, float_status *fs)    \
+{                                                                       \
+    float_status rto;                                                   \
+    TD r;                                                               \
+                                                                        \
+    mx_rto_begin(&rto, fs);                                             \
+    r = mx_round_##TS(s, &rto);                                         \
+    float_raise(get_float_exception_flags(&rto), fs);                   \
+    return r;                                                           \
+}                                                                       \
+                                                                        \
+static inline TD mx_update_##TS(mx_to_f64_fn *fa, mx_to_f64_fn *fb,     \
+                                const uint64_t *a, const uint64_t *b,   \
+                                int n, int scale_exp, TD c, int rnd,    \
+                                float_status *fs)                       \
+{                                                                       \
+    MXSum sum;                                                          \
+                                                                        \
+    if (rnd == ZVVM_RND_XCT) {                                          \
+        sum = mx_group_sum(fa, fb, a, b, n, scale_exp, TO_F64, c, fs);  \
+        return mx_round_##TS(&sum, fs);                                 \
+    }                                                                   \
+    sum = mx_group_sum(fa, fb, a, b, n, scale_exp, NULL, 0, fs);        \
+    return mx_add_##TS(c, rnd == ZVVM_RND_RTO ?                         \
+                          mx_round_rto_##TS(&sum, fs) :                 \
+                          mx_round_##TS(&sum, fs), fs);                 \
 }
 
-static inline uint16_t mx_add_bf16(uint16_t c, uint16_t s, float_status *fs)
-{
-    return bfloat16_add(c, s, fs);
-}
-
-static inline uint32_t mx_add_f32(uint32_t c, uint32_t s, float_status *fs)
-{
-    return float32_add(c, s, fs);
-}
-
-static inline uint64_t mx_add_f64(uint64_t c, uint64_t s, float_status *fs)
-{
-    return float64_add(c, s, fs);
-}
+GEN_MX_UPDATE(e4m3, uint8_t, mx_e4m3_to_f64, mx_ofp8_add_e4m3)
+GEN_MX_UPDATE(e5m2, uint8_t, mx_e5m2_to_f64, mx_ofp8_add_e5m2)
+GEN_MX_UPDATE(f16, uint16_t, mx_f16_to_f64, float16_add)
+GEN_MX_UPDATE(bf16, uint16_t, mx_bf16_to_f64, bfloat16_add)
+GEN_MX_UPDATE(f32, uint32_t, mx_f32_to_f64, float32_add)
+GEN_MX_UPDATE(f64, uint64_t, mx_f64_to_f64, float64_add)
 
 /* MXINT: round(ip * 2^e) to the C format from the exact integer sum. */
-static inline uint16_t mx_from_int_f16(int64_t ip, int e, float_status *fs)
-{
-    return int64_to_float16_scalbn(ip, e, fs);
+#define GEN_MX_FROM_INT(TS, TD, F)                                      \
+static inline TD mx_from_int_##TS(int64_t ip, int e, float_status *fs)  \
+{                                                                       \
+    return int64_to_##F##_scalbn(ip, e, fs);                            \
 }
 
-static inline uint16_t mx_from_int_bf16(int64_t ip, int e, float_status *fs)
-{
-    return int64_to_bfloat16_scalbn(ip, e, fs);
-}
-
-static inline uint32_t mx_from_int_f32(int64_t ip, int e, float_status *fs)
-{
-    return int64_to_float32_scalbn(ip, e, fs);
-}
-
-static inline uint64_t mx_from_int_f64(int64_t ip, int e, float_status *fs)
-{
-    return int64_to_float64_scalbn(ip, e, fs);
-}
+GEN_MX_FROM_INT(f16, uint16_t, float16)
+GEN_MX_FROM_INT(bf16, uint16_t, bfloat16)
+GEN_MX_FROM_INT(f32, uint32_t, float32)
+GEN_MX_FROM_INT(f64, uint64_t, float64)
 
 /*
  * GEN_ZVVMM_VFIMMACC_VV — MXINT: byte-aligned integer inputs, FP accumulator,
@@ -1821,65 +2024,65 @@ RVVCALL(GEN_ZVVMM_VFMMACC_VV, vf8wmmacc_vv_f64_e5m2_e4m3, O8WOP_UUU_D,
 
 /* vfmmacc MX same-width */
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfmmacc_vv_e4m3_mx, uint8_t, uint8_t,
-        MXF_E4M3, MXF_E4M3, e4m3)
+        mx_e4m3_to_f64, mx_e4m3_to_f64, e4m3)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfmmacc_vv_e5m2_mx, uint8_t, uint8_t,
-        MXF_E5M2, MXF_E5M2, e5m2)
+        mx_e5m2_to_f64, mx_e5m2_to_f64, e5m2)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfmmacc_vv_e5m2_from_e4m3_mx, uint8_t, uint8_t,
-        MXF_E4M3, MXF_E4M3, e5m2)
+        mx_e4m3_to_f64, mx_e4m3_to_f64, e5m2)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfmmacc_vv_e4m3_from_e5m2_mx, uint8_t, uint8_t,
-        MXF_E5M2, MXF_E5M2, e4m3)
+        mx_e5m2_to_f64, mx_e5m2_to_f64, e4m3)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfmmacc_vv_e4m3_e4m3_e5m2_mx, uint8_t, uint8_t,
-        MXF_E4M3, MXF_E5M2, e4m3)
+        mx_e4m3_to_f64, mx_e5m2_to_f64, e4m3)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfmmacc_vv_e5m2_e4m3_e5m2_mx, uint8_t, uint8_t,
-        MXF_E4M3, MXF_E5M2, e5m2)
+        mx_e4m3_to_f64, mx_e5m2_to_f64, e5m2)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfmmacc_vv_e4m3_e5m2_e4m3_mx, uint8_t, uint8_t,
-        MXF_E5M2, MXF_E4M3, e4m3)
+        mx_e5m2_to_f64, mx_e4m3_to_f64, e4m3)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfmmacc_vv_e5m2_e5m2_e4m3_mx, uint8_t, uint8_t,
-        MXF_E5M2, MXF_E4M3, e5m2)
+        mx_e5m2_to_f64, mx_e4m3_to_f64, e5m2)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfmmacc_vv_f16_mx, uint16_t, uint16_t,
-        MXF_F16, MXF_F16, f16)
+        mx_f16_to_f64, mx_f16_to_f64, f16)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfmmacc_vv_bf16_mx, uint16_t, uint16_t,
-        MXF_BF16, MXF_BF16, bf16)
+        mx_bf16_to_f64, mx_bf16_to_f64, bf16)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfmmacc_vv_f16_f16_bf16_mx, uint16_t, uint16_t,
-        MXF_F16, MXF_BF16, f16)
+        mx_f16_to_f64, mx_bf16_to_f64, f16)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfmmacc_vv_bf16_f16_bf16_mx, uint16_t,
-        uint16_t, MXF_F16, MXF_BF16, bf16)
+        uint16_t, mx_f16_to_f64, mx_bf16_to_f64, bf16)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfmmacc_vv_f16_bf16_f16_mx, uint16_t, uint16_t,
-        MXF_BF16, MXF_F16, f16)
+        mx_bf16_to_f64, mx_f16_to_f64, f16)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfmmacc_vv_bf16_bf16_f16_mx, uint16_t,
-        uint16_t, MXF_BF16, MXF_F16, bf16)
+        uint16_t, mx_bf16_to_f64, mx_f16_to_f64, bf16)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfmmacc_vv_f32_mx, uint32_t, uint32_t,
-        MXF_F32, MXF_F32, f32)
+        mx_f32_to_f64, mx_f32_to_f64, f32)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfmmacc_vv_f64_mx, uint64_t, uint64_t,
-        MXF_F64, MXF_F64, f64)
+        mx_f64_to_f64, mx_f64_to_f64, f64)
 
 /* vfwmmacc MX widening (byte-aligned inputs) */
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfwmmacc_vv_f16_e4m3_mx, uint16_t, uint8_t,
-        MXF_E4M3, MXF_E4M3, f16)
+        mx_e4m3_to_f64, mx_e4m3_to_f64, f16)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfwmmacc_vv_bf16_e4m3_mx, uint16_t, uint8_t,
-        MXF_E4M3, MXF_E4M3, bf16)
+        mx_e4m3_to_f64, mx_e4m3_to_f64, bf16)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfwmmacc_vv_f16_e5m2_mx, uint16_t, uint8_t,
-        MXF_E5M2, MXF_E5M2, f16)
+        mx_e5m2_to_f64, mx_e5m2_to_f64, f16)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfwmmacc_vv_bf16_e5m2_mx, uint16_t, uint8_t,
-        MXF_E5M2, MXF_E5M2, bf16)
+        mx_e5m2_to_f64, mx_e5m2_to_f64, bf16)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfwmmacc_vv_f16_e4m3_e5m2_mx, uint16_t,
-        uint8_t, MXF_E4M3, MXF_E5M2, f16)
+        uint8_t, mx_e4m3_to_f64, mx_e5m2_to_f64, f16)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfwmmacc_vv_bf16_e4m3_e5m2_mx, uint16_t,
-        uint8_t, MXF_E4M3, MXF_E5M2, bf16)
+        uint8_t, mx_e4m3_to_f64, mx_e5m2_to_f64, bf16)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfwmmacc_vv_f16_e5m2_e4m3_mx, uint16_t,
-        uint8_t, MXF_E5M2, MXF_E4M3, f16)
+        uint8_t, mx_e5m2_to_f64, mx_e4m3_to_f64, f16)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfwmmacc_vv_bf16_e5m2_e4m3_mx, uint16_t,
-        uint8_t, MXF_E5M2, MXF_E4M3, bf16)
+        uint8_t, mx_e5m2_to_f64, mx_e4m3_to_f64, bf16)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfwmmacc_vv_f32_f16_mx, uint32_t, uint16_t,
-        MXF_F16, MXF_F16, f32)
+        mx_f16_to_f64, mx_f16_to_f64, f32)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfwmmacc_vv_f32_bf16_mx, uint32_t, uint16_t,
-        MXF_BF16, MXF_BF16, f32)
+        mx_bf16_to_f64, mx_bf16_to_f64, f32)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfwmmacc_vv_f32_f16_bf16_mx, uint32_t,
-        uint16_t, MXF_F16, MXF_BF16, f32)
+        uint16_t, mx_f16_to_f64, mx_bf16_to_f64, f32)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfwmmacc_vv_f32_bf16_f16_mx, uint32_t,
-        uint16_t, MXF_BF16, MXF_F16, f32)
+        uint16_t, mx_bf16_to_f64, mx_f16_to_f64, f32)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfwmmacc_vv_f64_f32_mx, uint64_t, uint32_t,
-        MXF_F32, MXF_F32, f64)
+        mx_f32_to_f64, mx_f32_to_f64, f64)
 
 /* vfwmmacc MX 4-bit inputs (E2M1 only) */
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX_4BIT, vfwmmacc_vv_e4m3_e2m1_mx, uint8_t,
@@ -1889,21 +2092,21 @@ RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX_4BIT, vfwmmacc_vv_e5m2_e2m1_mx, uint8_t,
 
 /* vfqmmacc MX quad-widening (byte-aligned inputs) */
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfqmmacc_vv_f32_e4m3_mx, uint32_t, uint8_t,
-        MXF_E4M3, MXF_E4M3, f32)
+        mx_e4m3_to_f64, mx_e4m3_to_f64, f32)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfqmmacc_vv_f32_e5m2_mx, uint32_t, uint8_t,
-        MXF_E5M2, MXF_E5M2, f32)
+        mx_e5m2_to_f64, mx_e5m2_to_f64, f32)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfqmmacc_vv_f32_e4m3_e5m2_mx, uint32_t,
-        uint8_t, MXF_E4M3, MXF_E5M2, f32)
+        uint8_t, mx_e4m3_to_f64, mx_e5m2_to_f64, f32)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfqmmacc_vv_f32_e5m2_e4m3_mx, uint32_t,
-        uint8_t, MXF_E5M2, MXF_E4M3, f32)
+        uint8_t, mx_e5m2_to_f64, mx_e4m3_to_f64, f32)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfqmmacc_vv_f64_f16_mx, uint64_t, uint16_t,
-        MXF_F16, MXF_F16, f64)
+        mx_f16_to_f64, mx_f16_to_f64, f64)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfqmmacc_vv_f64_bf16_mx, uint64_t, uint16_t,
-        MXF_BF16, MXF_BF16, f64)
+        mx_bf16_to_f64, mx_bf16_to_f64, f64)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfqmmacc_vv_f64_f16_bf16_mx, uint64_t,
-        uint16_t, MXF_F16, MXF_BF16, f64)
+        uint16_t, mx_f16_to_f64, mx_bf16_to_f64, f64)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vfqmmacc_vv_f64_bf16_f16_mx, uint64_t,
-        uint16_t, MXF_BF16, MXF_F16, f64)
+        uint16_t, mx_bf16_to_f64, mx_f16_to_f64, f64)
 
 /* vfqmmacc MX 4-bit inputs (E2M1 only) */
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX_4BIT, vfqmmacc_vv_f16_e2m1_mx, uint16_t,
@@ -1917,13 +2120,13 @@ RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX_4BIT, vf8wmmacc_vv_f32_e2m1_mx, uint32_t,
 
 /* vf8wmmacc MX: OFP8+scale→FP64 (SEW=64, W=8, vm=0) */
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vf8wmmacc_vv_f64_e4m3_mx, uint64_t, uint8_t,
-        MXF_E4M3, MXF_E4M3, f64)
+        mx_e4m3_to_f64, mx_e4m3_to_f64, f64)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vf8wmmacc_vv_f64_e5m2_mx, uint64_t, uint8_t,
-        MXF_E5M2, MXF_E5M2, f64)
+        mx_e5m2_to_f64, mx_e5m2_to_f64, f64)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vf8wmmacc_vv_f64_e4m3_e5m2_mx, uint64_t,
-        uint8_t, MXF_E4M3, MXF_E5M2, f64)
+        uint8_t, mx_e4m3_to_f64, mx_e5m2_to_f64, f64)
 RVVCALL(GEN_ZVVMM_VFMMACC_VV_MX, vf8wmmacc_vv_f64_e5m2_e4m3_mx, uint64_t,
-        uint8_t, MXF_E5M2, MXF_E4M3, f64)
+        uint8_t, mx_e5m2_to_f64, mx_e4m3_to_f64, f64)
 
 /* vfwimmacc: signed integer (byte-aligned) inputs → FP accumulator, E8M0 MX */
 /* I8 → F16/BF16 (sew=1, widening=2) */
