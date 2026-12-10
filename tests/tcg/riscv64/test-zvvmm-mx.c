@@ -225,6 +225,9 @@ static double e8m0_to_double(uint8_t e8m0)
 static uint64_t int_to_accum_raw(double d, int accum_sew, int altfmt)
 {
     switch (accum_sew) {
+    /* E5M2 is the high byte of F16, for a value that E5M2 represents. */
+    case 1: return altfmt ? float_to_f16((float)d) >> 8
+                          : float_to_e4m3((float)d);
     case 2: return altfmt ? float_to_bf16((float)d) : float_to_f16((float)d);
     case 4: return f32_to_bits((float)d);
     case 8: return f64_to_bits(d);
@@ -1117,6 +1120,8 @@ static int test_mxint_operands(int accum_sew,  /* 2=f16/bf16, 4=f32, 8=f64 */
 static uint64_t default_nan(int accum_sew, int altfmt)
 {
     switch (accum_sew) {
+    case 1:
+        return altfmt ? 0x7E : 0x7F;    /* E5M2 or E4M3 */
     case 2:
         return altfmt ? 0x7FC0 : 0x7E00;
     case 4:
@@ -1218,12 +1223,15 @@ static int test_nan_scale(int accum_sew, int widening, int lmul, int lambda,
  * ====================================================================
  */
 
-static int test_exact_scale(int accum_sew, int widening, int lmul, int lambda,
-                            int altfmt, int in_bytes, uint16_t in,
-                            uint8_t scale_a, uint8_t scale_b,
-                            uint64_t c_init,
-                            uint64_t expect, uint64_t expect_fflags,
-                            uint64_t vlenb, emit_fn emit, const char *label)
+/* As test_exact_scale(), with altfmt_a and altfmt_b for the A and B types. */
+static int test_exact_scale_ab(int accum_sew, int widening, int lmul,
+                               int lambda, int altfmt, int altfmt_a,
+                               int altfmt_b, int in_bytes, uint16_t in,
+                               uint8_t scale_a, uint8_t scale_b,
+                               uint64_t c_init,
+                               uint64_t expect, uint64_t expect_fflags,
+                               uint64_t vlenb, emit_fn emit,
+                               const char *label)
 {
     int M = vlenb / (accum_sew * lambda);
     int mul_c = vlenb / (accum_sew * lambda * lambda);
@@ -1260,7 +1268,7 @@ static int test_exact_scale(int accum_sew, int widening, int lmul, int lambda,
     DO_TILE(INSN_VMTL_V24, C, (uint64_t)M);
 
     /* M rows of lambda*lmul SEW slots; N = M output columns. */
-    set_macc_vtype(accum_sew, lmul, lambda, altfmt, 0, 0,
+    set_macc_vtype(accum_sew, lmul, lambda, altfmt, altfmt_a, altfmt_b,
                    (uint64_t)M * lambda * lmul);
     DO_TILE(INSN_VMTL_V8,  X, (uint64_t)lambda * lmul);
     DO_TILE(INSN_VMTL_V16, X, (uint64_t)lambda * lmul);
@@ -1294,6 +1302,18 @@ static int test_exact_scale(int accum_sew, int widening, int lmul, int lambda,
 
     free(X); free(C); free(scale_buf);
     return fail;
+}
+
+static int test_exact_scale(int accum_sew, int widening, int lmul, int lambda,
+                            int altfmt, int in_bytes, uint16_t in,
+                            uint8_t scale_a, uint8_t scale_b,
+                            uint64_t c_init,
+                            uint64_t expect, uint64_t expect_fflags,
+                            uint64_t vlenb, emit_fn emit, const char *label)
+{
+    return test_exact_scale_ab(accum_sew, widening, lmul, lambda, altfmt,
+                               0, 0, in_bytes, in, scale_a, scale_b, c_init,
+                               expect, expect_fflags, vlenb, emit, label);
 }
 
 int main(int argc, char **argv)
@@ -1619,6 +1639,10 @@ int main(int argc, char **argv)
           "nan-scale vf8wmmacc e4m3->f64" },
         { 4, 8, 1, 1, 0, 1, 0x22,   0, 0, emit_vf8wmmacc_mx,
           "nan-scale vf8wmmacc e2m1->f32" },
+        { 1, 2, 1, 2, 0, 1, 0x22,   0, 0, emit_vfwmmacc_mx,
+          "nan-scale vfwmmacc e2m1->e4m3" },
+        { 1, 2, 1, 2, 1, 1, 0x22,   0, 0, emit_vfwmmacc_mx,
+          "nan-scale vfwmmacc e2m1->e5m2" },
         { 4, 8, 8, 1, 0, 1, 0x22,   1, 0, emit_vf8wmmacc_mx,
           "nan-scale vf8wmmacc e2m1->f32" },
         { 2, 2, 1, 2, 0, 1, 0x01,   0, 1, emit_vwmmacc_mx,
@@ -1791,6 +1815,46 @@ int main(int argc, char **argv)
     }
 
     /*
+     * C + S with C not zero, the same in every mode: C far above S, C far
+     * below S (with rnd = xct, the smaller one stands for a sticky bit),
+     * and C + S = 0.  The inputs are 1.0 (0x38) or 16 (0x58).
+     */
+    static const struct {
+        int accum_sew, widening, lambda;
+        uint16_t in;
+        uint8_t scale_a, scale_b;
+        uint64_t c_init, expect, expect_fflags;
+        emit_fn emit;
+        const char *label;
+    } c_add_tests[] = {
+        /* 1 + 8 * 2^-254 rounds to 1 (NX) */
+        { 8, 8, 1, 0x38, 0x00, 0x00, 0x3FF0000000000000ull,
+          0x3FF0000000000000ull, 0x01, emit_vf8wmmacc_mx,
+          "c-add vf8wmmacc e4m3->f64 C far above S" },
+        /* 2^-1074 + 8 * 2^254 rounds to 2^257 (NX) */
+        { 8, 8, 1, 0x38, 0xFE, 0xFE, 0x0000000000000001ull,
+          0x5000000000000000ull, 0x01, emit_vf8wmmacc_mx,
+          "c-add vf8wmmacc e4m3->f64 C far below S" },
+        /* -2^-20 + 2^-21 + 2^-21 = +0, exactly */
+        { 2, 2, 2, 0x58, 0x70, 0x70, 0x8010, 0x0000, 0x00,
+          emit_vfwmmacc_mx, "c-add vfwmmacc e4m3->f16 cancel" },
+    };
+    for (int t = 0; !mxint_only &&
+         t < sizeof(c_add_tests) / sizeof(c_add_tests[0]); t++) {
+        fail |= test_exact_scale(c_add_tests[t].accum_sew,
+                                 c_add_tests[t].widening, 1,
+                                 c_add_tests[t].lambda, 0, 1,
+                                 c_add_tests[t].in,
+                                 c_add_tests[t].scale_a,
+                                 c_add_tests[t].scale_b,
+                                 c_add_tests[t].c_init,
+                                 c_add_tests[t].expect,
+                                 c_add_tests[t].expect_fflags, vlenb,
+                                 c_add_tests[t].emit, c_add_tests[t].label);
+        tests++;
+    }
+
+    /*
      * The W products of a group are summed exactly, and C is updated once
      * per group, not once per block.  Rounding after each product in the
      * C format, with one update per block, gives the values in brackets.
@@ -1834,6 +1898,89 @@ int main(int argc, char **argv)
                                  group_tests[t].expect,
                                  group_tests[t].expect_fflags, vlenb,
                                  emit_vfwmmacc_mx, group_tests[t].label);
+        tests++;
+    }
+
+    /*
+     * NaN and infinite inputs.  Every A and B input is `in`, every scale is
+     * 1.0 and C starts at +0.  A NaN input gives the default NaN of C.
+     * The OFP8 NaNs are quiet: E5M2 0x7D, whose leading fraction bit is
+     * clear, raises no flag, as E5M2 0x7E and the E4M3 NaN do.  A
+     * signaling F16 or BF16 NaN raises NV (0x10).  inf * inf is inf, and
+     * inf * 0 is the default NaN with NV.
+     */
+    static const struct {
+        int accum_sew, widening, altfmt, altfmt_ab, in_bytes;
+        uint16_t in;
+        uint64_t expect, expect_fflags;
+        emit_fn emit;
+        const char *label;
+    } special_in_tests[] = {
+        { 4, 4, 0, 1, 1, 0x7D,   0x7FC00000, 0x00, emit_vfqwmmacc_mx,
+          "special-in vfqwmmacc e5m2->f32 NaN 0x7D" },
+        { 4, 4, 0, 1, 1, 0x7E,   0x7FC00000, 0x00, emit_vfqwmmacc_mx,
+          "special-in vfqwmmacc e5m2->f32 NaN 0x7E" },
+        { 4, 4, 0, 1, 1, 0xFD,   0x7FC00000, 0x00, emit_vfqwmmacc_mx,
+          "special-in vfqwmmacc e5m2->f32 NaN 0xFD" },
+        { 2, 2, 0, 1, 1, 0x7D,   0x7E00,     0x00, emit_vfwmmacc_mx,
+          "special-in vfwmmacc e5m2->f16 NaN 0x7D" },
+        { 8, 8, 0, 1, 1, 0x7D,   0x7FF8000000000000ull, 0x00,
+          emit_vf8wmmacc_mx, "special-in vf8wmmacc e5m2->f64 NaN 0x7D" },
+        { 4, 4, 0, 0, 1, 0x7F,   0x7FC00000, 0x00, emit_vfqwmmacc_mx,
+          "special-in vfqwmmacc e4m3->f32 NaN" },
+        { 4, 4, 0, 1, 1, 0x7C,   0x7F800000, 0x00, emit_vfqwmmacc_mx,
+          "special-in vfqwmmacc e5m2->f32 inf" },
+        { 4, 2, 0, 0, 2, 0x7C01, 0x7FC00000, 0x10, emit_vfwmmacc_mx,
+          "special-in vfwmmacc f16->f32 sNaN" },
+        { 4, 2, 0, 0, 2, 0x7E00, 0x7FC00000, 0x00, emit_vfwmmacc_mx,
+          "special-in vfwmmacc f16->f32 qNaN" },
+        { 4, 2, 0, 1, 2, 0x7F81, 0x7FC00000, 0x10, emit_vfwmmacc_mx,
+          "special-in vfwmmacc bf16->f32 sNaN" },
+        { 4, 2, 0, 0, 2, 0x7C00, 0x7F800000, 0x00, emit_vfwmmacc_mx,
+          "special-in vfwmmacc f16->f32 inf" },
+    };
+    for (int t = 0; !mxint_only &&
+         t < sizeof(special_in_tests) / sizeof(special_in_tests[0]); t++) {
+        int ab = special_in_tests[t].altfmt_ab;
+        /* An F16 C group of lambda 1 is legal only at VLEN 128. */
+        int lambda = special_in_tests[t].accum_sew == 2 ? 2 : 1;
+
+        fail |= test_exact_scale_ab(special_in_tests[t].accum_sew,
+                                    special_in_tests[t].widening, 1, lambda,
+                                    special_in_tests[t].altfmt,
+                                    ab, ab, special_in_tests[t].in_bytes,
+                                    special_in_tests[t].in,
+                                    E8M0_ONE, E8M0_ONE, 0,
+                                    special_in_tests[t].expect,
+                                    special_in_tests[t].expect_fflags, vlenb,
+                                    special_in_tests[t].emit,
+                                    special_in_tests[t].label);
+        tests++;
+    }
+
+    /*
+     * A NaN in an OFP8 C.  The inputs are E2M1 1.0 and every scale is 1.0,
+     * so C becomes the default NaN of its format whichever zvvm-rnd adds
+     * the group to it.  The OFP8 NaNs are quiet, so no flag is raised,
+     * including for E5M2 0x7D and 0xFD, whose leading fraction bit is clear.
+     */
+    static const struct {
+        int altfmt;
+        uint8_t c_init, expect;
+        const char *label;
+    } nan_c_tests[] = {
+        { 0, 0x7F, 0x7F, "nan-c vfwmmacc e2m1->e4m3 C=0x7F" },
+        { 0, 0xFF, 0x7F, "nan-c vfwmmacc e2m1->e4m3 C=0xFF" },
+        { 1, 0x7D, 0x7E, "nan-c vfwmmacc e2m1->e5m2 C=0x7D" },
+        { 1, 0xFD, 0x7E, "nan-c vfwmmacc e2m1->e5m2 C=0xFD" },
+        { 1, 0x7E, 0x7E, "nan-c vfwmmacc e2m1->e5m2 C=0x7E" },
+    };
+    for (int t = 0; !mxint_only &&
+         t < sizeof(nan_c_tests) / sizeof(nan_c_tests[0]); t++) {
+        fail |= test_exact_scale(1, 2, 1, 2, nan_c_tests[t].altfmt, 1, 0x22,
+                                 E8M0_ONE, E8M0_ONE, nan_c_tests[t].c_init,
+                                 nan_c_tests[t].expect, 0, vlenb,
+                                 emit_vfwmmacc_mx, nan_c_tests[t].label);
         tests++;
     }
 
