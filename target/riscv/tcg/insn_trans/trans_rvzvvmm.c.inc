@@ -497,8 +497,15 @@ static void mx_decode(mx_to_f64_fn *to_f64, uint64_t v, int *cls,
     }
 }
 
-/* Two's complement accumulator, wide enough for W products of F32. */
-#define MX_ACC_LIMBS 12
+/*
+ * Two's complement accumulator.  W products of F32 span about 560 bits
+ * from the smallest to the largest product.  mx_acc_add_c() adds C
+ * exactly only when its top bit is at most 116 bits above S and its
+ * bottom bit at most 52 bits below S: about 730 bits and a sign bit.
+ * mx_acc_add() writes a term into three limbs from bit lo - base (at most
+ * 669), so it needs 13 limbs.
+ */
+#define MX_ACC_LIMBS 13
 
 static void mx_acc_add(uint64_t *acc, const MXProd *p, int shift)
 {
@@ -580,9 +587,16 @@ static void mx_acc_shl(uint64_t *acc, int n)
  * When one term is below the 113-bit window of the other, only its sign
  * matters to the round-to-odd value: it is replaced by one bit, 2^4 below
  * that window, which keeps the accumulator small.  That needs the larger
- * term to fit in the window, which C (53 bits) always does.  S does too
- * for the 8-bit and 4-bit inputs of the MX forms; a wider S is added
- * exactly.
+ * term to fit in the window, which C (53 bits) always does, and S does
+ * for 8-bit and 4-bit inputs.
+ *
+ * A wider S (F16, BF16 or F32 products far apart) is a multiple of
+ * 2^s_lo, its trailing one.  A C with |C| < 2^s_lo is then replaced by
+ * one bit of its sign at 2^(s_lo - 1): S + C and the replacement lie in
+ * the same open interval between two multiples of 2^s_lo, and the window
+ * of the sum (at least 2^(s_hi - 113) >= 2^s_lo) only sees which interval
+ * that is.  Otherwise C overlaps S, or lies at most 116 bits above it,
+ * and is added exactly; the accumulator holds that span.
  */
 static void mx_acc_add_c(uint64_t *acc, int *base, bool sign, uint64_t m,
                          int lo)
@@ -613,6 +627,10 @@ static void mx_acc_add_c(uint64_t *acc, int *base, bool sign, uint64_t m,
         /* |C| < 2^(s_hi - 116) */
         t.lo = 1;
         lo = s_hi - 120;
+    } else if (s_hi - s_lo > 112 && hi < s_lo) {
+        /* |C| < 2^s_lo */
+        t.lo = 1;
+        lo = s_lo - 1;
     }
     if (lo < *base) {
         g_assert(s_hi - lo + 2 < MX_ACC_LIMBS * 64);
