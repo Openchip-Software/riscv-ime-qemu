@@ -1079,23 +1079,281 @@ static int test_vf8wmmacc_fp4(int lmul, int lambda, uint64_t vlenb,
     return fail;
 }
 
+/*
+ * ====================================================================
+ * Test: one update of C per sub-dot-product, as zvvm-rnd selects
+ *
+ * A sub-dot-product is the W products of one SEW-bit position of A and
+ * B.  Its exact sum S updates C once, in increasing k:
+ *   xct: C = round(C + S)
+ *   rto: C = round(C + round_to_odd(S))
+ *   frm: C = round(C + round(S))
+ * Every row of A and B holds the same K inputs: a[n] and b[n] at
+ * k = step[n] * lambda * W + idx[n], zero elsewhere.  Every element of C
+ * starts at c_init and must end at expect[rnd], with fflags
+ * expect_fflags[rnd].  lambda is picked from VLEN so that the C group is
+ * legal.  frm is RNE (round to nearest, ties to even).
+ * ====================================================================
+ */
+
+enum { RND_XCT, RND_RTO, RND_FRM };
+
+static void emit_vfmmacc(void)   { DO_MACC(INSN_VFMMACC_VV); }
+static void emit_vfwmmacc(void)  { DO_MACC(INSN_VFWMMACC_VV); }
+static void emit_vfqwmmacc(void) { DO_MACC(INSN_VFQWMMACC_VV); }
+static void emit_vf8wmmacc(void) { DO_MACC(INSN_VF8WMMACC_VV); }
+
+#define SUBDOT_MAX 8
+#define FF_NX 0x01
+#define FF_NV 0x10
+#define FF_OF 0x04
+
+struct subdot_case {
+    int accum_sew, widening, lmul, altfmt, altfmt_a, altfmt_b;
+    int n;
+    struct { int step, idx; uint64_t a, b; } p[SUBDOT_MAX];
+    uint64_t c_init;
+    uint64_t expect[3], expect_fflags[3];      /* by RND_* */
+    void (*emit)(void);
+    const char *label;
+    int lambda_min;                             /* 0: 1 */
+};
+
+static int test_subdot(const struct subdot_case *t, int rnd, uint64_t vlenb)
+{
+    int sew = t->accum_sew, W = t->widening, in_bytes = sew / W;
+    int lambda = t->lambda_min ? t->lambda_min : 1, M, mul_c;
+
+    for (;; lambda *= 2) {
+        mul_c = vlenb / (sew * lambda * lambda);
+        if (mul_c <= 8) {
+            break;
+        }
+    }
+    M = vlenb / (sew * lambda);
+    if (mul_c < 1 || M < 1) {
+        return 0;
+    }
+
+    int K = lambda * t->lmul * W;
+    uint8_t *A = calloc((size_t)M * K, in_bytes);
+    uint8_t *B = calloc((size_t)M * K, in_bytes);
+    uint8_t *C = calloc((size_t)M * M, sew);
+
+    /* Row r of A or B^T: K consecutive inputs, in k order. */
+    for (int r = 0; r < M; r++) {
+        for (int n = 0; n < t->n; n++) {
+            int k = t->p[n].step * lambda * W + t->p[n].idx;
+            write_elem(A, r * K + k, in_bytes, t->p[n].a);
+            write_elem(B, r * K + k, in_bytes, t->p[n].b);
+        }
+    }
+    for (int e = 0; e < M * M; e++) {
+        write_elem(C, e, sew, t->c_init);
+    }
+
+    set_macc_vtype_vl(sew, mul_c, lambda, t->altfmt, t->altfmt_a,
+                      t->altfmt_b, (uint64_t)M * M);
+    DO_TILE(INSN_VMTL_V16, C, (uint64_t)M);
+
+    /* M rows of lambda * LMUL SEW slots; N = M columns. */
+    set_macc_vtype_vl(sew, t->lmul, lambda, t->altfmt, t->altfmt_a,
+                      t->altfmt_b, (uint64_t)M * lambda * t->lmul);
+    DO_TILE(INSN_VMTL_V8, A, (uint64_t)lambda * t->lmul);
+    DO_TILE(INSN_VMTL_V0, B, (uint64_t)lambda * t->lmul);
+
+    uint64_t fflags;
+    asm volatile("csrw fflags, zero" : : : "memory");
+    t->emit();
+    asm volatile("csrr %0, fflags" : "=r"(fflags) : : "memory");
+
+    set_macc_vtype_vl(sew, mul_c, lambda, t->altfmt, t->altfmt_a,
+                      t->altfmt_b, (uint64_t)M * M);
+    DO_TILE(INSN_VMTS_V16, C, (uint64_t)M);
+
+    int fail = 0;
+    if (fflags != t->expect_fflags[rnd]) {
+        printf("FAIL %s m%d l%d: fflags 0x%lx, expected 0x%lx\n",
+               t->label, t->lmul, lambda, (unsigned long)fflags,
+               (unsigned long)t->expect_fflags[rnd]);
+        fail = 1;
+    }
+    for (int e = 0; e < M * M && !fail; e++) {
+        uint64_t got = read_elem(C, e, sew);
+        if (got != t->expect[rnd]) {
+            printf("FAIL %s m%d l%d: C[%d][%d] got 0x%lx exp 0x%lx\n",
+                   t->label, t->lmul, lambda, e / M, e % M,
+                   (unsigned long)got, (unsigned long)t->expect[rnd]);
+            fail = 1;
+        }
+    }
+
+    free(A); free(B); free(C);
+    return fail;
+}
+
+#define E4M3_ONE 0x38
+
+/*
+ * Values from exact arithmetic, in the order xct, rto, frm.  A fused
+ * multiply-add per product, with C inside every sub-dot-product, gives
+ * none of them in the W > 1 cases marked "fused".
+ */
+static const struct subdot_case subdot_tests[] = {
+    /*
+     * W = 1: (1 + 2^-12)^2 = 1 + 2^-11 + 2^-24; C = -1.
+     * xct: 2^-11 + 2^-24, exact.  rto: the product rounds to odd,
+     * 1 + 2^-11 + 2^-23, and C becomes 2^-11 + 2^-23.  frm: the product
+     * is a tie that rounds to 1 + 2^-11, and C becomes 2^-11.
+     */
+    { 4, 1, 1, 0, 0, 0, 1, { { 0, 0, 0x3F800800, 0x3F800800 } }, 0xBF800000,
+      { 0x3A000400, 0x3A000800, 0x3A000000 }, { 0, FF_NX, FF_NX },
+      emit_vfmmacc, "subdot vfmmacc f32 product rounding" },
+    /* W = 2: 2048 + (1 + 1) = 2050.  [fused: 2048 + 1 ties to 2048] */
+    { 2, 2, 1, 0, 0, 0, 2,
+      { { 0, 0, E4M3_ONE, E4M3_ONE }, { 0, 1, E4M3_ONE, E4M3_ONE } },
+      0x6800, { 0x6801, 0x6801, 0x6801 }, { 0, 0, 0 },
+      emit_vfwmmacc, "subdot vfwmmacc e4m3->f16 half ULPs" },
+    /*
+     * Two sub-dot-products in one LMUL=1 step (lambda >= 2), 32 * 64 + 0
+     * and 1 + 1, from C = 0: 2050.  [fused: 2048, NX]
+     */
+    { 2, 2, 1, 0, 0, 0, 4,
+      { { 0, 0, 0x60, 0x68 }, { 0, 1, 0x00, 0x00 },
+        { 0, 2, E4M3_ONE, E4M3_ONE }, { 0, 3, E4M3_ONE, E4M3_ONE } },
+      0x0000, { 0x6801, 0x6801, 0x6801 }, { 0, 0, 0 },
+      emit_vfwmmacc, "subdot vfwmmacc e4m3->f16 two groups", 2 },
+    /*
+     * 128 * 256 twice: S = 2^16; C = -65504.  xct: 32, exact.  rto:
+     * S overflows to 65504 (OF, NX), C becomes +0.  frm: S overflows to
+     * +inf (OF, NX), C becomes +inf.
+     */
+    { 2, 2, 1, 0, 0, 0, 2, { { 0, 0, 0x70, 0x78 }, { 0, 1, 0x70, 0x78 } },
+      0xFBFF, { 0x5000, 0x0000, 0x7C00 },
+      { 0, FF_OF | FF_NX, FF_OF | FF_NX },
+      emit_vfwmmacc, "subdot vfwmmacc e4m3->f16 S overflows" },
+    /*
+     * S = 1 + 2^-12 (1 * 1 + 2^-6 * 2^-6); C = 2048.  xct: 2049 + 2^-12
+     * is above the tie and rounds to 2050.  rto: S rounds to 1 + 2^-10,
+     * then 2050.  frm: S rounds to 1, and 2049 ties to 2048.
+     */
+    { 2, 2, 1, 0, 0, 0, 2,
+      { { 0, 0, E4M3_ONE, E4M3_ONE }, { 0, 1, 0x08, 0x08 } },
+      0x6800, { 0x6801, 0x6801, 0x6800 }, { FF_NX, FF_NX, FF_NX },
+      emit_vfwmmacc, "subdot vfwmmacc e4m3->f16 S rounded before add" },
+    /*
+     * The same 1 as two sub-dot-products, in two LMUL=1 steps: each adds
+     * 1 to 2048, a tie that rounds to 2048 (NX).  [one update: 2050]
+     */
+    { 2, 2, 2, 0, 0, 0, 2,
+      { { 0, 0, E4M3_ONE, E4M3_ONE }, { 1, 0, E4M3_ONE, E4M3_ONE } },
+      0x6800, { 0x6800, 0x6800, 0x6800 }, { FF_NX, FF_NX, FF_NX },
+      emit_vfwmmacc, "subdot vfwmmacc e4m3->f16 LMUL steps" },
+    /* W = 4: 2^24 + 4 * 1.  [fused: 2^24, NX] */
+    { 4, 4, 1, 0, 0, 0, 4,
+      { { 0, 0, E4M3_ONE, E4M3_ONE }, { 0, 1, E4M3_ONE, E4M3_ONE },
+        { 0, 2, E4M3_ONE, E4M3_ONE }, { 0, 3, E4M3_ONE, E4M3_ONE } },
+      0x4B800000, { 0x4B800002, 0x4B800002, 0x4B800002 }, { 0, 0, 0 },
+      emit_vfqwmmacc, "subdot vfqwmmacc e4m3->f32 half ULPs" },
+    /* W = 8: 2^53 + 8 * 1.  [fused: 2^53, NX] */
+    { 8, 8, 1, 0, 0, 0, 8,
+      { { 0, 0, E4M3_ONE, E4M3_ONE }, { 0, 1, E4M3_ONE, E4M3_ONE },
+        { 0, 2, E4M3_ONE, E4M3_ONE }, { 0, 3, E4M3_ONE, E4M3_ONE },
+        { 0, 4, E4M3_ONE, E4M3_ONE }, { 0, 5, E4M3_ONE, E4M3_ONE },
+        { 0, 6, E4M3_ONE, E4M3_ONE }, { 0, 7, E4M3_ONE, E4M3_ONE } },
+      0x4340000000000000ull,
+      { 0x4340000000000004ull, 0x4340000000000004ull,
+        0x4340000000000004ull }, { 0, 0, 0 },
+      emit_vf8wmmacc, "subdot vf8wmmacc e4m3->f64 half ULPs" },
+    /*
+     * F32 -> F64, S = 2^100 * 2^100 + 2^-149 * 2^-149 = 2^200 + 2^-298
+     * spans 499 bits; C = 2^-1074 lies far below it.  xct: 2^200, NX.
+     * rto: S rounds to odd, 2^200 + 2^148.  frm: 2^200.
+     */
+    { 8, 2, 1, 0, 0, 0, 2, { { 0, 0, 0x71800000, 0x71800000 }, { 0, 1, 1, 1 } },
+      0x0000000000000001ull,
+      { 0x4C70000000000000ull, 0x4C70000000000001ull,
+        0x4C70000000000000ull }, { FF_NX, FF_NX, FF_NX },
+      emit_vfwmmacc, "subdot vfwmmacc f32->f64 wide S, tiny C" },
+    /*
+     * The same S with C = -2^-298, which cancels its low product.  xct:
+     * 2^200, exact.  rto: 2^200 + 2^148 (NX).  frm: 2^200 (NX).
+     */
+    { 8, 2, 1, 0, 0, 0, 2, { { 0, 0, 0x71800000, 0x71800000 }, { 0, 1, 1, 1 } },
+      0xAD50000000000000ull,
+      { 0x4C70000000000000ull, 0x4C70000000000001ull,
+        0x4C70000000000000ull }, { 0, FF_NX, FF_NX },
+      emit_vfwmmacc, "subdot vfwmmacc f32->f64 wide S, C cancels" },
+    /*
+     * E4M3 inputs, E5M2 C (vtype.altfmt = 1): C = 0x7D is a NaN whose
+     * quiet bit is clear.  OFP8 NaNs are quiet, so it raises no flag.
+     */
+    { 1, 1, 1, 1, 0, 0, 1, { { 0, 0, E4M3_ONE, E4M3_ONE } }, 0x7D,
+      { 0x7E, 0x7E, 0x7E }, { 0, 0, 0 },
+      emit_vfmmacc, "subdot vfmmacc e4m3->e5m2 NaN C" },
+    /*
+     * E5M2 inputs, F16 C: 0x7D is an E5M2 NaN whose top fraction bit is
+     * clear.  OFP8 NaNs are quiet: the default NaN, no flag.
+     */
+    { 2, 2, 1, 0, 1, 1, 2,
+      { { 0, 0, 0x7D, 0x3C }, { 0, 1, 0x3C, 0xFD } },
+      0x0000, { 0x7E00, 0x7E00, 0x7E00 }, { 0, 0, 0 },
+      emit_vfwmmacc, "subdot vfwmmacc e5m2->f16 NaN inputs" },
+    /*
+     * The same wide S, from the largest F32 squared, with C = 2^350
+     * above it: 2^350, NX.  C is added exactly, 648 bits above the
+     * smallest product.
+     */
+    { 8, 2, 1, 0, 0, 0, 2,
+      { { 0, 0, 0x7F7FFFFF, 0x7F7FFFFF }, { 0, 1, 1, 1 } },
+      0x55D0000000000000ull,
+      { 0x55D0000000000000ull, 0x55D0000000000000ull,
+        0x55D0000000000000ull }, { FF_NX, FF_NX, FF_NX },
+      emit_vfwmmacc, "subdot vfwmmacc f32->f64 wide S, C above" },
+    /* F16 inputs: a signaling NaN input raises NV. */
+    { 2, 1, 1, 0, 0, 0, 1, { { 0, 0, 0x7C01, 0x3C00 } }, 0x0000,
+      { 0x7E00, 0x7E00, 0x7E00 }, { FF_NV, FF_NV, FF_NV },
+      emit_vfmmacc, "subdot vfmmacc f16 signaling NaN input" },
+};
+
 /* ====================================================================
  * Main
  * ==================================================================== */
 
-int main(void)
+int main(int argc, char **argv)
 {
+    /*
+     * "rnd=xct", "rnd=rto" or "rnd=frm" gives the zvvm-rnd value of the
+     * CPU, to select the expected values; the default is xct.
+     */
+    int rnd = RND_XCT;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "rnd=xct") == 0) {
+            rnd = RND_XCT;
+        } else if (strcmp(argv[i], "rnd=rto") == 0) {
+            rnd = RND_RTO;
+        } else if (strcmp(argv[i], "rnd=frm") == 0) {
+            rnd = RND_FRM;
+        } else {
+            printf("unknown argument %s\n", argv[i]);
+            return 1;
+        }
+    }
+
     uint64_t vlenb;
     asm volatile("csrr %0, vlenb" : "=r"(vlenb));
 
     static const int lmuls[]   = {1, 2, 4, 8};
-    static const int lambdas[] = {1, 2, 4, 8};
+    /* Up to 64: at large VLEN, only a large lambda gives a legal C group. */
+    static const int lambdas[] = {1, 2, 4, 8, 16, 32, 64};
+    const int nl = sizeof(lambdas) / sizeof(lambdas[0]);
 
     int fail = 0;
     int tests = 0;
 
     for (int li = 0; li < 4; li++) {
-        for (int ai = 0; ai < 4; ai++) {
+        for (int ai = 0; ai < nl; ai++) {
             int lmul   = lmuls[li];
             int lambda = lambdas[ai];
 
@@ -1381,7 +1639,7 @@ int main(void)
 
     /* Octet-widening FP tests: vf8wmmacc (W=8) */
     for (int li = 0; li < 4; li++) {
-        for (int ai = 0; ai < 4; ai++) {
+        for (int ai = 0; ai < nl; ai++) {
             int lmul   = lmuls[li];
             int lambda = lambdas[ai];
 
@@ -1410,6 +1668,11 @@ int main(void)
                                     0, 1, 0, "vf8wmmacc e5m2xe4m3->f64");
             tests++;
         }
+    }
+
+    for (int t = 0; t < sizeof(subdot_tests) / sizeof(subdot_tests[0]); t++) {
+        fail |= test_subdot(&subdot_tests[t], rnd, vlenb);
+        tests++;
     }
 
     if (fail) {
