@@ -127,6 +127,35 @@ foreach rnd : ['xct', 'rto', 'frm']
   endforeach
 endforeach
 
+# test-zvvmm-fp again at every other VLEN. The VLEN 65536 run takes about
+# two minutes, more than the default timeout.
+foreach vlen : ['128', '512', '1024', '2048', '4096', '8192', '16384', '32768',
+                '65536']
+  tests += {
+    'test-zvvmm-fp.c': {
+      'test_name': 'test-zvvmm-fp-vlen' + vlen,
+      'qemu_args': ['-cpu', 'rv64,v=true,x-zvvm=true,zfbfmin=true,' +
+                    'zvfbfa=true,x-zvfofp8min=true,vlen=' + vlen],
+      'timeout': 600,
+    },
+  }
+endforeach
+
+# test-zvvmm-fp for each zvvm-rnd value at VLEN 128 and 256.
+foreach rnd : ['xct', 'rto', 'frm']
+  foreach vlen : ['128', '256']
+    tests += {
+      'test-zvvmm-fp.c': {
+        'test_name': 'test-zvvmm-fp-rnd-' + rnd + '-' + vlen,
+        'qemu_args': ['-cpu', 'rv64,v=true,x-zvvm=true,zfbfmin=true,' +
+                      'zvfbfa=true,x-zvfofp8min=true,vlen=' + vlen +
+                      ',zvvm-rnd=' + rnd],
+        'wrapper': [prog_run_with_args, 'rnd=' + rnd, '--'],
+      },
+    }
+  endforeach
+endforeach
+
 tests += {
   'test-vlm-vsm.c': {
     'test_name': 'test-vlm-vsm-16384',
