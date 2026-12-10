@@ -1498,6 +1498,7 @@ static void riscv_cpu_init(Object *obj)
     cpu->env.vext_ver = VEXT_VERSION_1_00_0;
     cpu->cfg.max_satp_mode = -1;
     cpu->cfg.zvvm_lambda_supported = 0b1111111;
+    cpu->cfg.zvvm_rnd = ZVVM_RND_XCT;
 
     if (mcc->def->profile) {
         mcc->def->profile->enabled = true;
@@ -2079,6 +2080,55 @@ static const PropertyInfo prop_zvvm_lambda = {
     .description = "zvvm-lambda-supported",
     .get = prop_lambda_supported_get,
     .set = prop_lambda_supported_set,
+};
+
+/*
+ * zvvm-rnd: the rnd parameter of the IME floating-point accumulation
+ * model, for every (SEW, W, lambda), with G = 1 and psm = 0.
+ *   xct: C = round_frm(C + S), the default, as the spec prefers
+ *   rto: C = round_frm(C + round_rto(S))
+ *   frm: C = round_frm(C + round_frm(S))
+ */
+static const char *const zvvm_rnd_names[] = {
+    [ZVVM_RND_XCT] = "xct",
+    [ZVVM_RND_FRM] = "frm",
+    [ZVVM_RND_RTO] = "rto",
+};
+
+static void prop_zvvm_rnd_set(Object *obj, Visitor *v, const char *name,
+                              void *opaque, Error **errp)
+{
+    RISCVCPU *cpu = RISCV_CPU(obj);
+    g_autofree char *value = NULL;
+
+    if (!visit_type_str(v, name, &value, errp)) {
+        return;
+    }
+
+    for (int i = 0; i < ARRAY_SIZE(zvvm_rnd_names); i++) {
+        if (g_strcmp0(value, zvvm_rnd_names[i]) == 0) {
+            cpu_option_add_user_setting(cpu, name);
+            cpu->cfg.zvvm_rnd = i;
+            return;
+        }
+    }
+    error_setg(errp, "IME: unsupported rounding '%s'", value);
+    error_append_hint(errp, "Valid values are xct, rto and frm.\n");
+}
+
+static void prop_zvvm_rnd_get(Object *obj, Visitor *v, const char *name,
+                              void *opaque, Error **errp)
+{
+    const char *value = zvvm_rnd_names[RISCV_CPU(obj)->cfg.zvvm_rnd];
+
+    visit_type_str(v, name, (char **)&value, errp);
+}
+
+static const PropertyInfo prop_zvvm_rnd = {
+    .type = "str",
+    .description = "IME FP group rounding: xct (default), rto or frm",
+    .get = prop_zvvm_rnd_get,
+    .set = prop_zvvm_rnd_set,
 };
 
 static void prop_cbom_blksize_set(Object *obj, Visitor *v, const char *name,
@@ -2974,6 +3024,7 @@ static const Property riscv_cpu_properties[] = {
     {.name = "elen", .info = &prop_elen},
 
     {.name = "zvvm-lambda", .info = &prop_zvvm_lambda},
+    {.name = "zvvm-rnd", .info = &prop_zvvm_rnd},
 
     {.name = "cbom_blocksize", .info = &prop_cbom_blksize},
     {.name = "cbop_blocksize", .info = &prop_cbop_blksize},

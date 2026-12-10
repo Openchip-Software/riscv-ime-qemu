@@ -170,6 +170,8 @@ BOOL_FIELD(ext_sha)
 
 /* Zvmma (IME) features */
 TYPED_FIELD(uint16_t, zvvm_lambda_supported, 0)
+/* FP group rounding (rnd): ZVVM_RND_XCT, ZVVM_RND_FRM or ZVVM_RND_RTO */
+TYPED_FIELD(uint8_t, zvvm_rnd, 0)
 
 /*
  * Always 'true' booleans for named features
