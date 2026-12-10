@@ -133,6 +133,13 @@ enum {
 #define VEXT_VERSION_1_00_0 0x00010000
 #define VEXT_VER_1_00_0_STR "v1.0"
 
+/* IME FP group rounding (rnd), cfg.zvvm_rnd */
+enum {
+    ZVVM_RND_XCT,
+    ZVVM_RND_FRM,
+    ZVVM_RND_RTO,
+};
+
 enum {
     TRANSLATE_SUCCESS,
     TRANSLATE_FAIL,
