@@ -119,3 +119,19 @@ run-test-zvvmm-mx-rnd-%: test-zvvmm-mx
 	    -cpu $(ZVVMM_MX_CPU)$(zvvmm_vlen)$(ZVVMM_COMMA)zvvm-rnd=$(zvvmm_rnd) \
 	    $< rnd=$(zvvmm_rnd))
 EXTRA_RUNS += $(foreach r,$(ZVVMM_MX_RNDS),$(foreach v,128 256,run-test-zvvmm-mx-rnd-$(r)-$(v)))
+
+# test-zvvmm-fp again at every other VLEN, and for each zvvm-rnd value at
+# VLEN 128 and 256 (run-test-zvvmm-fp-rnd-<rnd>-<vlen>).
+ZVVMM_FP_VLENS = 128 512 1024 2048 4096 8192 16384 32768 65536
+ZVVMM_FP_CPU = rv64,v=true,x-zvvm=true,zfbfmin=true,zvfbfa=true,x-zvfofp8min=true,vlen=
+# The VLEN 65536 run takes about two minutes, more than the default TIMEOUT.
+run-test-zvvmm-fp-vlen%: TIMEOUT=600
+run-test-zvvmm-fp-vlen%: test-zvvmm-fp
+	$(call run-test, $@, $(QEMU) $(QEMU_OPTS) -cpu $(ZVVMM_FP_CPU)$* $<)
+EXTRA_RUNS += $(foreach v,$(ZVVMM_FP_VLENS),run-test-zvvmm-fp-vlen$(v))
+
+run-test-zvvmm-fp-rnd-%: test-zvvmm-fp
+	$(call run-test, $@, $(QEMU) $(QEMU_OPTS) \
+	    -cpu $(ZVVMM_FP_CPU)$(zvvmm_vlen)$(ZVVMM_COMMA)zvvm-rnd=$(zvvmm_rnd) \
+	    $< rnd=$(zvvmm_rnd))
+EXTRA_RUNS += $(foreach r,$(ZVVMM_MX_RNDS),$(foreach v,128 256,run-test-zvvmm-fp-rnd-$(r)-$(v)))
