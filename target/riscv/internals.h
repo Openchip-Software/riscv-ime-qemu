@@ -19,6 +19,7 @@
 #ifndef RISCV_CPU_INTERNALS_H
 #define RISCV_CPU_INTERNALS_H
 
+#include "qemu/host-utils.h"
 #include "exec/cpu-common.h"
 #include "hw/core/registerfields.h"
 #include "fpu/softfloat-types.h"
@@ -263,6 +264,45 @@ static inline target_ulong adjust_addr_virt(CPURISCVState *env,
 static inline int insn_len(uint16_t first_word)
 {
     return (first_word & 3) == 3 ? 4 : 2;
+}
+
+/*
+ * Return the lambdas in the zvvm-lambda mask @lambda_mask that are
+ * architecturally permissible for VLEN = 8 * @vlenb and SEW = 8 << @vsew,
+ * as a bitmask in which bit (n - 1) stands for the vtype.lambda[2:0]
+ * encoding n (lambda = 1 << (n - 1)).  A lambda is permissible when
+ * EMUL_C = VLEN / (SEW * lambda^2) is in {1, 2, 4, 8, 16}.  The result is
+ * zero outside the IME-legal (VLEN, SEW) domain.
+ */
+static inline uint32_t riscv_zvvm_lambda_permissible(uint32_t vlenb,
+                                                     uint32_t lambda_mask,
+                                                     uint8_t vsew)
+{
+    int vlen_log2 = ctz32(vlenb) + 3;
+    uint32_t mask = 0;
+    int enc;
+
+    for (enc = 1; enc <= 7; enc++) {
+        int emul_c_log2 = vlen_log2 - (vsew + 3) - 2 * (enc - 1);
+
+        if (emul_c_log2 >= 0 && emul_c_log2 <= 4 &&
+            (lambda_mask & (1 << (enc - 1)))) {
+            mask |= 1 << (enc - 1);
+        }
+    }
+    return mask;
+}
+
+/*
+ * Return the lambdas that the CPU supports for its VLEN and
+ * SEW = 8 << vsew: those set in the zvvm-lambda property that are
+ * permissible for (VLEN, SEW).
+ */
+static inline uint32_t riscv_zvvm_lambda_supported(const RISCVCPUConfig *cfg,
+                                                   uint8_t vsew)
+{
+    return riscv_zvvm_lambda_permissible(cfg->vlenb,
+                                         cfg->zvvm_lambda_supported, vsew);
 }
 
 int riscv_monitor_get_register_legacy(CPUState *cs, const char *name,

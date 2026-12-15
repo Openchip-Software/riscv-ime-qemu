@@ -104,32 +104,6 @@ void vext_vtype_init(CPURISCVState *env)
 }
 
 /*
- * Return the lambda values that the CPU supports for the current VLEN
- * and SEW = 8 << vsew, as a bitmask in which bit (n - 1) stands for the
- * vtype.lambda[2:0] encoding n.  A lambda is supported when it is set in
- * the zvvm-lambda property and EMUL_C = VLEN / (SEW * lambda^2) is in
- * {1, 2, 4, 8, 16}.  The mask is zero outside the IME-legal (VLEN, SEW)
- * domain.
- */
-static uint32_t zvvm_lambda_supported_for_sew(const RISCVCPUConfig *cfg,
-                                              uint8_t vsew)
-{
-    int vlen_log2 = ctz32(cfg->vlenb) + 3;
-    uint32_t mask = 0;
-    int enc;
-
-    for (enc = 1; enc <= 7; enc++) {
-        int emul_c_log2 = vlen_log2 - (vsew + 3) - 2 * (enc - 1);
-
-        if (emul_c_log2 >= 0 && emul_c_log2 <= 4 &&
-            (cfg->zvvm_lambda_supported & (1 << (enc - 1)))) {
-            mask |= 1 << (enc - 1);
-        }
-    }
-    return mask;
-}
-
-/*
  * Select vtype.lambda[2:0] for a configuration instruction, following
  * the lambda write rules of the Zvvm specification.  The encodings
  * 1 to 7 increase with the lambda value, so they compare as the values.
@@ -236,7 +210,7 @@ target_ulong HELPER(vsetvl)(CPURISCVState *env, target_ulong s1,
          * therefore always request 0.
          */
         env->vlambda = zvvm_select_lambda(
-            zvvm_lambda_supported_for_sew(&cpu->cfg, vsew),
+            riscv_zvvm_lambda_supported(&cpu->cfg, vsew),
             lambda, env->vlambda);
 
         /* Strip lambda from s2; altfmt_A/B/bs stay in env->vtype */
