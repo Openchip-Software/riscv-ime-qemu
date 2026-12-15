@@ -49,6 +49,10 @@ tests += {
     'cflags': ['-march=rv64gcv'],
     'qemu_args': ['-cpu', 'rv64,v=true,vlen=256,x-zvvm=true,x-zvvfmmmx=true'],
   },
+  'test-zvvm-lambda.c': {
+    'cflags': ['-march=rv64gcv'],
+    'qemu_args': ['-cpu', 'rv64,v=true,vlen=256,x-zvvm=true'],
+  },
 }
 
 # Again with only lambda 1 and 2 supported; the argument tells the test.
