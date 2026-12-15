@@ -370,6 +370,19 @@ static uint64_t double_to_fp_raw(double d, int sew, int use_alt)
     return 0;
 }
 
+/*
+ * vsetvl selects only a lambda for which EMUL_C = VLEN / (SEW * lambda^2)
+ * is in {1, 2, 4, 8, 16}; it replaces any other request.  sew is in bytes.
+ * A and B are loaded with the lambda of the multiply-accumulate, so the
+ * tests skip a lambda that their load SEW does not permit.
+ */
+static int lambda_permissible(uint64_t vlenb, int sew, int lambda)
+{
+    uint64_t denom = (uint64_t)sew * lambda * lambda;
+
+    return vlenb % denom == 0 && vlenb / denom >= 1 && vlenb / denom <= 16;
+}
+
 /* ====================================================================
  * Test: same-width vfmmacc.vv
  *
@@ -541,7 +554,8 @@ static int test_vfwmmacc(int accum_sew, int lmul, int lambda, uint64_t vlenb,
     int mul_c = vlenb / (accum_sew * lambda * lambda);
     int linesize_c = lambda * lmul;
 
-    if (M < W || mul_c != lmul) {
+    if (M < W || mul_c != lmul ||
+        !lambda_permissible(vlenb, input_sew, lambda)) {
         return 0;
     }
 
@@ -658,7 +672,8 @@ static int test_vfqwmmacc(int accum_sew, int lmul, int lambda, uint64_t vlenb,
     int mul_c = vlenb / (accum_sew * lambda * lambda);
     int linesize_c = lambda * lmul;
 
-    if (M < W || mul_c != lmul) {
+    if (M < W || mul_c != lmul ||
+        !lambda_permissible(vlenb, input_sew, lambda)) {
         return 0;
     }
 
@@ -859,7 +874,8 @@ static int test_vfqwmmacc_fp4(int lmul, int lambda, uint64_t vlenb,
     int linesize_load = lambda * lmul;
     int linesize_c = lambda * lmul;
 
-    if (M < 1 || mul_c != lmul) {
+    if (M < 1 || mul_c != lmul ||
+        !lambda_permissible(vlenb, 1, lambda)) {
         return 0;
     }
 
@@ -947,7 +963,8 @@ static int test_vf8wmmacc(int accum_sew, int lmul, int lambda, uint64_t vlenb,
     int mul_c = vlenb / (accum_sew * lambda * lambda);
     int linesize_c = lambda * lmul;
 
-    if (M < W || mul_c != lmul || input_sew < 1) {
+    if (M < W || mul_c != lmul || input_sew < 1 ||
+        !lambda_permissible(vlenb, input_sew, lambda)) {
         return 0;
     }
 
@@ -1030,7 +1047,8 @@ static int test_vf8wmmacc_fp4(int lmul, int lambda, uint64_t vlenb,
     int mul_c = vlenb / (accum_sew * lambda * lambda);
     int linesize_load = lambda * lmul;
 
-    if (M < W || mul_c != lmul) {
+    if (M < W || mul_c != lmul ||
+        !lambda_permissible(vlenb, 1, lambda)) {
         return 0;
     }
 
