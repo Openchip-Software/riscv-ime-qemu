@@ -668,6 +668,17 @@ static int test_undisturbed(void)
     return fail;
 }
 
+/*
+ * vsetvl selects only a lambda for which EMUL_C = VLEN / (SEW * lambda^2)
+ * is in {1, 2, 4, 8, 16}; it replaces any other request.  sew is in bytes.
+ */
+static int lambda_permissible(uint64_t vlenb, int sew, int lambda)
+{
+    uint64_t denom = (uint64_t)sew * lambda * lambda;
+
+    return vlenb % denom == 0 && vlenb / denom >= 1 && vlenb / denom <= 16;
+}
+
 /* ====================================================================
  * Main: iterate over all valid (sew, lmul, lambda) configurations
  * ==================================================================== */
@@ -702,7 +713,8 @@ int main(int argc, char **argv)
                 int lambda = lambdas[ai];
                 int mu     = (int)vlenb / (sew * lambda);
 
-                if (mu < 1 || !(lambda_mask & lambda)) {
+                if (mu < 1 || !(lambda_mask & lambda) ||
+                    !lambda_permissible(vlenb, sew, lambda)) {
                     continue;
                 }
 
