@@ -11,11 +11,11 @@
 
 name: CI
 
-# Run for pull requests into ime/11.1.2 only: when one is opened,
+# Run for pull requests into ime/11.2.0 only: when one is opened,
 # reopened or updated. Pushes to feature branches do not run CI.
 on:
   pull_request:
-    branches: ['ime/11.1.2']
+    branches: ['ime/11.2.0']
   workflow_dispatch:
 
 permissions:
