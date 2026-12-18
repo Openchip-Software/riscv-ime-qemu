@@ -456,6 +456,39 @@ static void riscv_cpu_validate_vendor_ext(RISCVCPU *cpu, Error **errp)
     }
 }
 
+/*
+ * The Zvvm specification requires an implementation to support at least
+ * one permissible lambda for every (VLEN, SEW) in the IME-legal domain.
+ * Every SEW up to ELEN is in that domain, since VLEN >= ELEN, and the
+ * configuration instructions select vtype.lambda for each of them.
+ */
+static void riscv_cpu_validate_zvvm_lambda(RISCVCPUConfig *cfg, Error **errp)
+{
+    uint32_t vlen = cfg->vlenb << 3;
+    uint8_t vsew;
+
+    for (vsew = 0; (8u << vsew) <= cfg->elen; vsew++) {
+        uint32_t permissible, enc;
+
+        if (riscv_zvvm_lambda_supported(cfg, vsew)) {
+            continue;
+        }
+        permissible = riscv_zvvm_lambda_permissible(cfg->vlenb, 0x7f, vsew);
+        error_setg(errp, "zvvm-lambda=0x%x supports no lambda for SEW=%u "
+                   "at VLEN=%u", cfg->zvvm_lambda_supported, 8u << vsew,
+                   vlen);
+        error_append_hint(errp, "Set at least one of the permissible lambdas:");
+        for (enc = 1; enc <= 7; enc++) {
+            if (permissible & (1 << (enc - 1))) {
+                error_append_hint(errp, " %u (bit %u)", 1u << (enc - 1),
+                                  enc - 1);
+            }
+        }
+        error_append_hint(errp, "\n");
+        return;
+    }
+}
+
 static void riscv_cpu_disable_priv_spec_isa_exts(RISCVCPU *cpu)
 {
     CPURISCVState *env = &cpu->env;
@@ -655,6 +688,14 @@ void riscv_cpu_validate_set_extensions(RISCVCPU *cpu, Error **errp)
     if (local_err != NULL) {
         error_propagate(errp, local_err);
         return;
+    }
+
+    if (cpu->cfg.ext_zvvm) {
+        riscv_cpu_validate_zvvm_lambda(&cpu->cfg, &local_err);
+        if (local_err != NULL) {
+            error_propagate(errp, local_err);
+            return;
+        }
     }
 
     /* The Zve64d extension depends on the Zve64f extension */

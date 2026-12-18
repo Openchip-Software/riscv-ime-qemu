@@ -49,6 +49,10 @@ tests += {
     'cflags': ['-march=rv64gcv'],
     'qemu_args': ['-cpu', 'rv64,v=true,vlen=256,x-zvvm=true,x-zvvfmmmx=true'],
   },
+  'test-zvvm-lambda.c': {
+    'cflags': ['-march=rv64gcv'],
+    'qemu_args': ['-cpu', 'rv64,v=true,vlen=256,x-zvvm=true'],
+  },
 }
 
 # Again with only lambda 1 and 2 supported; the argument tells the test.
@@ -59,6 +63,21 @@ tests += {
     'wrapper': [prog_run_with_args, '3', '--'],
   },
 }
+
+# CPU realize must reject a zvvm-lambda mask that leaves an SEW up to ELEN
+# with no permissible lambda at the configured VLEN, and name that SEW.
+foreach r : [['256', '1', '8'], ['1024', '3', '8'], ['256', '4', '32'],
+             ['128', '64', '8']]
+  tests += {
+    'test-zvvm-lambda.c': {
+      'test_name': 'test-zvvm-lambda-reject-' + '-'.join(r),
+      'qemu_args': ['-cpu', 'rv64,v=true,x-zvvm=true,vlen=' + r[0] +
+                    ',zvvm-lambda=' + r[1]],
+      'wrapper': [prog_run_and_expect_error,
+                  'supports no lambda for SEW=' + r[2] + ' '],
+    },
+  }
+endforeach
 
 # Again with the all-ones fill for agnostic elements enabled.
 tests += {

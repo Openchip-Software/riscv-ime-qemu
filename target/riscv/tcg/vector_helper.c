@@ -93,17 +93,49 @@ static inline void reset_ill_vtype(CPURISCVState *env)
     /* only set vill bit. */
     env->vill = 1;
     env->vtype = 0;
+    env->vlambda = 0;
     env->vl = 0;
     env->vstart = 0;
 }
 
 void vext_vtype_init(CPURISCVState *env)
 {
-    if (riscv_cpu_cfg(env)->ext_zvvm) {
-        env->vlambda = 0b001;
-    }
-
     reset_ill_vtype(env);
+}
+
+/*
+ * Select vtype.lambda[2:0] for a configuration instruction, following
+ * the lambda write rules of the Zvvm specification.  The encodings
+ * 1 to 7 increase with the lambda value, so they compare as the values.
+ * - A request of 0 keeps the current lambda if it is supported for the
+ *   new SEW, and otherwise selects the largest supported lambda.
+ * - A nonzero request is kept if it is supported.  Otherwise the largest
+ *   supported lambda below the request is selected, or the smallest
+ *   supported lambda if there is none below it.
+ * - Outside the IME-legal domain no lambda is supported: the result is 0.
+ */
+static uint8_t zvvm_select_lambda(uint32_t supported, uint8_t requested,
+                                  uint8_t current)
+{
+    uint32_t below;
+
+    if (supported == 0) {
+        return 0;
+    }
+    if (requested == 0) {
+        if (current != 0 && (supported & (1 << (current - 1)))) {
+            return current;
+        }
+        return 32 - clz32(supported);
+    }
+    if (supported & (1 << (requested - 1))) {
+        return requested;
+    }
+    below = supported & ((1u << (requested - 1)) - 1);
+    if (below) {
+        return 32 - clz32(below);
+    }
+    return ctz32(supported) + 1;
 }
 
 target_ulong HELPER(vsetvl)(CPURISCVState *env, target_ulong s1,
@@ -169,12 +201,17 @@ target_ulong HELPER(vsetvl)(CPURISCVState *env, target_ulong s1,
         reset_ill_vtype(env);
         return 0;
     }
-    
-    target_ulong lambda = (s2 >> (xlen - 4)) & 0b111;
 
-    if (riscv_cpu_cfg(env)->ext_zvvm) {
-        if (lambda && riscv_cpu_cfg(env)->zvvm_lambda_supported & (1 << (lambda - 1)))
-            env->vlambda = lambda;
+    if (cpu->cfg.ext_zvvm) {
+        uint8_t lambda = (s2 >> (xlen - 4)) & 0b111;
+
+        /*
+         * vsetvli and vsetivli have no lambda bits in their immediate and
+         * therefore always request 0.
+         */
+        env->vlambda = zvvm_select_lambda(
+            riscv_zvvm_lambda_supported(&cpu->cfg, vsew),
+            lambda, env->vlambda);
 
         /* Strip lambda from s2; altfmt_A/B/bs stay in env->vtype */
         s2 &= ~MAKE_64BIT_MASK(xlen - 4, 3); /* lambda[2:0] */
