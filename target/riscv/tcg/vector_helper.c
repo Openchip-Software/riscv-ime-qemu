@@ -195,8 +195,8 @@ target_ulong HELPER(vsetvl)(CPURISCVState *env, target_ulong s1,
 static inline uint32_t vext_max_elems(uint32_t desc, uint32_t log2_esz)
 {
     /*
-     * As simd_desc support at most 2048 bytes, the max vlen is 1024 bits.
-     * so vlen in bytes (vlenb) is encoded as maxsz.
+     * vlen in bytes (vlenb) is encoded as maxsz of simd_desc, and lmul in
+     * its data.
      */
     uint32_t vlenb = simd_maxsz(desc);
 

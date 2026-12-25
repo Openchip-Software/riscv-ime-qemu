@@ -41,6 +41,17 @@ run-test-vldst-vlmax-4096: test-vldst-vlmax
 	$(call run-test, $@, $(QEMU) $(QEMU_OPTS) $<)
 EXTRA_RUNS += run-test-vldst-vlmax-4096
 
+# Whole register moves and full e8/m8 groups: up to 64 KiB per operation.
+TESTS += test-vreg-group
+test-vreg-group: CFLAGS += -march=rv64gcv
+test-vreg-group: LDFLAGS += -static
+run-test-vreg-group: QEMU_OPTS += -cpu rv64,v=true,vlen=65536
+
+VREG_GROUP_VLENS = 128 1024 8192 16384 32768
+run-test-vreg-group-vlen%: test-vreg-group
+	$(call run-test, $@, $(QEMU) $(QEMU_OPTS) -cpu rv64$(COMMA)v=true$(COMMA)vlen=$* $<)
+EXTRA_RUNS += $(foreach v,$(VREG_GROUP_VLENS),run-test-vreg-group-vlen$(v))
+
 TESTS += test-zvvmtls
 test-zvvmtls: CFLAGS += -march=rv64gcv
 test-zvvmtls: LDFLAGS += -static
