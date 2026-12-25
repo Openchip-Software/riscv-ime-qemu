@@ -118,7 +118,11 @@ static TCGTBCPUState riscv_get_tb_cpu_state(CPUState *cs)
          * vector size can be operated might be less than 8 bytes,
          * which is not supported by GVEC. So we set vl_eq_vlmax flag to true
          * only when maxsz >= 8 bytes.
+         *
+         * The largest group, LMUL = 8 at the maximum VLEN, must fit in
+         * the maxsz field of simd_desc.
          */
+        QEMU_BUILD_BUG_ON(RV_VLEN_MAX / 8 * 8 > (8 << SIMD_MAXSZ_BITS));
 
         /* lmul encoded as in DisasContext::lmul */
         int8_t lmul = sextract32(FIELD_EX64(env->vtype, VTYPE, VLMUL), 0, 3);
@@ -129,8 +133,7 @@ static TCGTBCPUState riscv_get_tb_cpu_state(CPUState *cs)
         uint32_t vlmax = vext_get_vlmax(cpu->cfg.vlenb, vsew, lmul);
         uint32_t maxsz = vlmax << vsew;
         bool vl_eq_vlmax = (env->vstart == 0) && (vlmax == env->vl) &&
-                           (maxsz >= 8) &&
-                           (maxsz <= (8 << SIMD_MAXSZ_BITS));
+                           (maxsz >= 8);
         flags = FIELD_DP32(flags, TB_FLAGS, VILL, env->vill);
         flags = FIELD_DP32(flags, TB_FLAGS, SEW, vsew);
         flags = FIELD_DP32(flags, TB_FLAGS, LMUL,
