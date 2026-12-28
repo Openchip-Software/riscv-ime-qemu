@@ -247,16 +247,39 @@ static bool trans_vsetvl(DisasContext *s, arg_vsetvl *a)
     return do_vsetvl(s, a->rd, a->rs1, s2);
 }
 
+/*
+ * Return the vtype value that vsetvli and vsetivli request with zimm.  The
+ * Zvvm fields bs, altfmt_A and altfmt_B (vtype[XLEN-5:XLEN-7]) are outside
+ * the immediate and keep their current values.
+ */
+static TCGv get_vtypei(DisasContext *s, int zimm)
+{
+    TCGv_i64 vtype;
+    TCGv ret;
+
+    if (!s->cfg_ptr->ext_zvvm) {
+        return tcg_constant_tl(zimm);
+    }
+
+    vtype = tcg_temp_new_i64();
+    ret = tcg_temp_new();
+    tcg_gen_ld_i64(vtype, tcg_env, offsetof(CPURISCVState, vtype));
+    tcg_gen_andi_i64(vtype, vtype, MAKE_64BIT_MASK(get_xlen(s) - 7, 3));
+    tcg_gen_ori_i64(vtype, vtype, zimm);
+    tcg_gen_trunc_i64_tl(ret, vtype);
+    return ret;
+}
+
 static bool trans_vsetvli(DisasContext *s, arg_vsetvli *a)
 {
-    TCGv s2 = tcg_constant_tl(a->zimm);
+    TCGv s2 = get_vtypei(s, a->zimm);
     return do_vsetvl(s, a->rd, a->rs1, s2);
 }
 
 static bool trans_vsetivli(DisasContext *s, arg_vsetivli *a)
 {
     TCGv s1 = tcg_constant_tl(a->rs1);
-    TCGv s2 = tcg_constant_tl(a->zimm);
+    TCGv s2 = get_vtypei(s, a->zimm);
     return do_vsetivli(s, a->rd, s1, s2);
 }
 
