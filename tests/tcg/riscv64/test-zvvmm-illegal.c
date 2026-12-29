@@ -7,7 +7,7 @@
  * VL is not a multiple of lambda * LMUL, the exception is raised at run
  * time and must report the PC of the multiply-accumulate.
  *
- * Each case runs the integer vwmmacc.vv and the FP vfwmmacc.vv, with vm=1
+ * Each case runs the integer vqmmacc.vv and the FP vfqmmacc.vv, with vm=1
  * and with vm=0 (MXINT and MX), at SEW=32, LMUL=1 and lambda=2.  With
  * VLEN=256 the C group has 2 registers and A and B have 1 register each.
  *
@@ -24,12 +24,12 @@
     ((f6) << 26 | (vm) << 25 | (vs2) << 20 | (vs1) << 15 | \
      (f3) << 12 | (vd) << 7 | 0x57u)
 
-#define F6_VWMMACC      0x39u   /* funct3=000 */
-#define F6_VFWMMACC     0x15u   /* funct3=001 */
+#define F6_VQMMACC      0x3Au   /* funct3=000 */
+#define F6_VFQMMACC     0x16u   /* funct3=001 */
 
 /* The four instructions under test, with given vm, vs2, vs1 and vd. */
-#define VWMMACC(vm, vs2, vs1, vd)   MACC(F6_VWMMACC, 0u, vm, vs2, vs1, vd)
-#define VFWMMACC(vm, vs2, vs1, vd)  MACC(F6_VFWMMACC, 1u, vm, vs2, vs1, vd)
+#define VQMMACC(vm, vs2, vs1, vd)   MACC(F6_VQMMACC, 0u, vm, vs2, vs1, vd)
+#define VFQMMACC(vm, vs2, vs1, vd)  MACC(F6_VFQMMACC, 1u, vm, vs2, vs1, vd)
 
 static volatile int sigill_count;      /* written by the SIGILL handler */
 static volatile uintptr_t trap_pc;     /* written by the SIGILL handler */
@@ -108,48 +108,48 @@ int main(void)
     set_vtype(-1);
 
     /* Legal: C=v16-v17, A=v8, B=v4, and A or B right after C. */
-    RUN(VWMMACC(1, 4, 8, 16));
-    RUN(VFWMMACC(1, 4, 8, 16));
-    RUN(VWMMACC(0, 4, 8, 16));
-    RUN(VFWMMACC(0, 4, 8, 16));
-    RUN(VWMMACC(1, 18, 8, 16));
-    RUN(VFWMMACC(0, 4, 18, 16));
+    RUN(VQMMACC(1, 4, 8, 16));
+    RUN(VFQMMACC(1, 4, 8, 16));
+    RUN(VQMMACC(0, 4, 8, 16));
+    RUN(VFQMMACC(0, 4, 8, 16));
+    RUN(VQMMACC(1, 18, 8, 16));
+    RUN(VFQMMACC(0, 4, 18, 16));
     /* With vm=1, any operand may be v0. */
-    RUN(VWMMACC(1, 0, 8, 16));
-    RUN(VFWMMACC(1, 4, 0, 16));
-    RUN(VWMMACC(1, 4, 8, 0));
+    RUN(VQMMACC(1, 0, 8, 16));
+    RUN(VFQMMACC(1, 4, 0, 16));
+    RUN(VQMMACC(1, 4, 8, 0));
     fail |= check("legal operands", 0);
 
     /* vstart != 0 */
-    RUN_VSTART(VWMMACC(1, 4, 8, 16));
-    RUN_VSTART(VFWMMACC(1, 4, 8, 16));
-    RUN_VSTART(VWMMACC(0, 4, 8, 16));
-    RUN_VSTART(VFWMMACC(0, 4, 8, 16));
+    RUN_VSTART(VQMMACC(1, 4, 8, 16));
+    RUN_VSTART(VFQMMACC(1, 4, 8, 16));
+    RUN_VSTART(VQMMACC(0, 4, 8, 16));
+    RUN_VSTART(VFQMMACC(0, 4, 8, 16));
     fail |= check("vstart != 0", 4);
 
     /* C overlaps A (vs1): A is the first or the second register of C. */
-    RUN(VWMMACC(1, 4, 16, 16));
-    RUN(VWMMACC(1, 4, 17, 16));
-    RUN(VFWMMACC(1, 4, 17, 16));
-    RUN(VWMMACC(0, 4, 17, 16));
-    RUN(VFWMMACC(0, 4, 16, 16));
+    RUN(VQMMACC(1, 4, 16, 16));
+    RUN(VQMMACC(1, 4, 17, 16));
+    RUN(VFQMMACC(1, 4, 17, 16));
+    RUN(VQMMACC(0, 4, 17, 16));
+    RUN(VFQMMACC(0, 4, 16, 16));
     fail |= check("C overlaps A", 5);
 
     /* C overlaps B (vs2). */
-    RUN(VWMMACC(1, 16, 8, 16));
-    RUN(VWMMACC(1, 17, 8, 16));
-    RUN(VFWMMACC(1, 17, 8, 16));
-    RUN(VWMMACC(0, 16, 8, 16));
-    RUN(VFWMMACC(0, 17, 8, 16));
+    RUN(VQMMACC(1, 16, 8, 16));
+    RUN(VQMMACC(1, 17, 8, 16));
+    RUN(VFQMMACC(1, 17, 8, 16));
+    RUN(VQMMACC(0, 16, 8, 16));
+    RUN(VFQMMACC(0, 17, 8, 16));
     fail |= check("C overlaps B", 5);
 
     /* vm=0: v0 holds the scales, so no operand may overlap it. */
-    RUN(VWMMACC(0, 4, 8, 0));
-    RUN(VFWMMACC(0, 4, 8, 0));
-    RUN(VWMMACC(0, 4, 0, 16));
-    RUN(VFWMMACC(0, 4, 0, 16));
-    RUN(VWMMACC(0, 0, 8, 16));
-    RUN(VFWMMACC(0, 0, 8, 16));
+    RUN(VQMMACC(0, 4, 8, 0));
+    RUN(VFQMMACC(0, 4, 8, 0));
+    RUN(VQMMACC(0, 4, 0, 16));
+    RUN(VFQMMACC(0, 4, 0, 16));
+    RUN(VQMMACC(0, 0, 8, 16));
+    RUN(VFQMMACC(0, 0, 8, 16));
     fail |= check("vm=0 operand overlaps v0", 6);
 
     /*
@@ -158,18 +158,18 @@ int main(void)
      */
     set_vtype(3);
     trap_pc = 0;
-    RUN_AT(VWMMACC(1, 4, 8, 16));
-    fail |= check("vwmmacc odd VL", 1);
+    RUN_AT(VQMMACC(1, 4, 8, 16));
+    fail |= check("vqmmacc odd VL", 1);
     if (trap_pc != expected_pc) {
-        printf("FAIL vwmmacc odd VL: trap PC 0x%lx, expected 0x%lx\n",
+        printf("FAIL vqmmacc odd VL: trap PC 0x%lx, expected 0x%lx\n",
                (unsigned long)trap_pc, (unsigned long)expected_pc);
         fail = 1;
     }
     trap_pc = 0;
-    RUN_AT(VFWMMACC(0, 4, 8, 16));
-    fail |= check("vfwmmacc MX odd VL", 1);
+    RUN_AT(VFQMMACC(0, 4, 8, 16));
+    fail |= check("vfqmmacc MX odd VL", 1);
     if (trap_pc != expected_pc) {
-        printf("FAIL vfwmmacc MX odd VL: trap PC 0x%lx, expected 0x%lx\n",
+        printf("FAIL vfqmmacc MX odd VL: trap PC 0x%lx, expected 0x%lx\n",
                (unsigned long)trap_pc, (unsigned long)expected_pc);
         fail = 1;
     }
