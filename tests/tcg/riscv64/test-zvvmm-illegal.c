@@ -11,12 +11,17 @@
  * and with vm=0 (MXINT and MX), at SEW=32, LMUL=1 and lambda=2.  With
  * VLEN=256 the C group has 2 registers and A and B have 1 register each.
  *
+ * With vm=0, only the widening forms with 4-bit or 8-bit inputs are
+ * defined.  test_mx_forms() runs each input and accumulator format that is
+ * legal with vm=1, and checks that vm=0 traps for all other forms.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <ucontext.h>
 
 /* funct6 vm vs2 vs1 funct3 vd OP-V */
@@ -94,6 +99,95 @@ static int check(const char *what, int expect)
         return 1;
     }
     return 0;
+}
+
+/* C=v16, A=v8, B=v4, with vm=1 and with vm=0 */
+#define FORM(name, f6, f3)                                              \
+    static void name(void)      { RUN(MACC(f6, f3, 1, 4, 8, 16)); }     \
+    static void name##_mx(void) { RUN(MACC(f6, f3, 0, 4, 8, 16)); }
+
+FORM(vwmmacc,   0x39u, 0u)
+FORM(vqmmacc,   0x3Au, 0u)
+FORM(v8wmmacc,  0x3Bu, 0u)
+FORM(vfmmacc,   0x14u, 1u)
+FORM(vfwmmacc,  0x15u, 1u)
+FORM(vfqmmacc,  0x16u, 1u)
+FORM(vf8wmmacc, 0x17u, 1u)
+
+/*
+ * The encoding maps of the IME spec: one bit per (altfmt_A, altfmt_B,
+ * altfmt), numbered altfmt_A * 4 + altfmt_B * 2 + altfmt.  vm1 has the
+ * forms to run with vm=1, mx the forms that are defined with vm=0.  With
+ * vm=0 the integer instructions accumulate in an FP format; their inputs
+ * are signed, and altfmt selects BF16.
+ */
+static const struct {
+    const char *name;
+    void (*run)(void);
+    void (*run_mx)(void);
+    int sew;
+    uint8_t vm1, mx;
+} forms[] = {
+#define F(insn, sew, vm1, mx)  { #insn, insn, insn##_mx, sew, vm1, mx }
+    F(vwmmacc,    8, 0x55, 0x00),   /* Int4 */
+    F(vwmmacc,   16, 0xFF, 0x03),   /* Int8 -> FP16, BF16 */
+    F(vwmmacc,   32, 0x55, 0x00),   /* Int16 */
+    F(vwmmacc,   64, 0x55, 0x00),   /* Int32 */
+    F(vqmmacc,   16, 0xFF, 0x03),   /* Int4 -> FP16, BF16 */
+    F(vqmmacc,   32, 0x55, 0x01),   /* Int8 -> FP32 */
+    F(vqmmacc,   64, 0x55, 0x00),   /* Int16 */
+    F(v8wmmacc,  32, 0x55, 0x01),   /* Int4 -> FP32 */
+    F(v8wmmacc,  64, 0x55, 0x01),   /* Int8 -> FP64 */
+    F(vfmmacc,    8, 0xFF, 0x00),   /* OFP8 */
+    F(vfmmacc,   16, 0xBD, 0x00),   /* FP16, BF16 */
+    F(vfmmacc,   32, 0x01, 0x00),   /* FP32 */
+    F(vfmmacc,   64, 0x01, 0x00),   /* FP64 */
+    F(vfwmmacc,   8, 0x03, 0x03),   /* OFP4 -> OFP8 */
+    F(vfwmmacc,  16, 0xFF, 0xFF),   /* OFP8 -> FP16, BF16 */
+    F(vfwmmacc,  32, 0x55, 0x00),   /* FP16, BF16 -> FP32 */
+    F(vfwmmacc,  64, 0x01, 0x00),   /* FP32 -> FP64 */
+    F(vfqmmacc,  16, 0x03, 0x03),   /* OFP4 -> FP16, BF16 */
+    F(vfqmmacc,  32, 0x55, 0x55),   /* OFP8 -> FP32 */
+    F(vfqmmacc,  64, 0x55, 0x00),   /* FP16, BF16 -> FP64 */
+    F(vf8wmmacc, 32, 0x01, 0x01),   /* OFP4 -> FP32 */
+    F(vf8wmmacc, 64, 0x55, 0x55),   /* OFP8 -> FP64 */
+#undef F
+};
+
+static int test_mx_forms(void)
+{
+    int fail = 0;
+
+    for (int f = 0; f < sizeof(forms) / sizeof(forms[0]); f++) {
+        /* bs is in bit 3 of i */
+        for (int i = 0; i < 16; i++) {
+            int fmt = 1 << (i & 7);
+            char what[64];
+
+            if (!(forms[f].vm1 & fmt)) {
+                continue;
+            }
+
+            /* LMUL=1, lambda=2, VL=VLMAX */
+            uint64_t vtype = (uint64_t)__builtin_ctz(forms[f].sew / 8) << 3
+                           | (uint64_t)(i & 1) << 8
+                           | (uint64_t)(i >> 1 & 1) << 57
+                           | (uint64_t)(i >> 2 & 1) << 58
+                           | (uint64_t)(i >> 3 & 1) << 59
+                           | 2ull << 60;
+            asm volatile("vsetvl zero, %0, %1" : : "r"(-1l), "r"(vtype));
+
+            snprintf(what, sizeof(what), "%s e%d vtype 0x%lx vm=1",
+                     forms[f].name, forms[f].sew, (unsigned long)vtype);
+            forms[f].run();
+            fail |= check(what, 0);
+
+            what[strlen(what) - 1] = '0';
+            forms[f].run_mx();
+            fail |= check(what, !(forms[f].mx & fmt));
+        }
+    }
+    return fail;
 }
 
 int main(void)
@@ -174,6 +268,8 @@ int main(void)
         fail = 1;
     }
     resume_pc = 0;
+
+    fail |= test_mx_forms();
 
     if (fail) {
         printf("FAILED\n");
