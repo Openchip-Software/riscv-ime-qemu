@@ -1,9 +1,10 @@
 /*
  * RISC-V Zvvmm MX (E8M0-microscaled) Unit Test
  *
- * Validates E8M0-microscaled FP MACC (vm=0 of vfmmacc/vfwmmacc/vfqwmmacc)
+ * Validates E8M0-microscaled FP MACC (vm=0 of vfwmmacc/vfqwmmacc/vf8wmmacc)
  * and MXINT FP-accumulator MACC (vm=0 of vwmmacc/vqwmmacc = vfwimmacc/
- * vfqwimmacc) for all valid (SEW, lambda, LMUL) combinations.
+ * vfqwimmacc) for all valid (SEW, lambda, LMUL) combinations.  Only 4-bit
+ * and 8-bit inputs have microscaled forms.
  * Pass "mxint" as the only argument to run just the MXINT tests.
  *
  * Register allocation: v0=scale, v8=A(vs2), v16=B(vs1), v24=C(vd).
@@ -26,8 +27,7 @@
  * Instruction encodings: vs2=v8, vs1=v16, vd=v24, vm=0
  * ------------------------------------------------------------------ */
 
-/* MX FP MACC (vm=0 of vfmmacc/vfwmmacc/vfqwmmacc, funct3=001) */
-#define INSN_VFMMACC_VV_MX    0x50881C57u  /* funct6=010100 */
+/* MX FP MACC (vm=0 of vfwmmacc/vfqwmmacc, funct3=001) */
 #define INSN_VFWMMACC_VV_MX   0x54881C57u  /* funct6=010101 */
 #define INSN_VFQWMMACC_VV_MX  0x58881C57u  /* funct6=010110 */
 
@@ -74,7 +74,6 @@
 
 /* Per-instruction emit stubs (keep DO_MACC argument as a literal constant) */
 typedef void (*emit_fn)(void);
-static void emit_vfmmacc_mx(void)  { DO_MACC(INSN_VFMMACC_VV_MX); }
 static void emit_vfwmmacc_mx(void) { DO_MACC(INSN_VFWMMACC_VV_MX); }
 static void emit_vfqwmmacc_mx(void){ DO_MACC(INSN_VFQWMMACC_VV_MX); }
 static void emit_vwmmacc_mx(void)  { DO_MACC(INSN_VWMMACC_VV_MX); }
@@ -259,7 +258,7 @@ static double accum_raw_to_double(uint64_t raw, int accum_sew, int altfmt)
 
 static int test_mx_fmmacc_in(int accum_sew,  /* 2=f16/bf16, 4=f32, 8=f64 */
                              int input_sew,  /* input element size in bytes */
-                             int widening,   /* 1=same, 2=widen, 4=qwiden */
+                             int widening,   /* 2, 4 or 8 */
                              int lmul, int lambda, uint64_t vlenb,
                              int altfmt, int altfmt_a, int altfmt_b,
                              uint8_t scale_a_e8m0, uint8_t scale_b_e8m0,
@@ -1338,37 +1337,6 @@ static int test_exact_scale_ab(int accum_sew, int widening, int lmul,
     return fail;
 }
 
-/*
- * vfwmmacc F32 -> F64 with scale 2^0.  The first group of each row has
- * the products big * big and 2^-149 * 2^-149, so its exact sum S spans
- * about 500 bits; every other input is zero.  lambda is the least one
- * with a legal C group.
- */
-static int test_wide_sum(uint32_t big, uint64_t c_init, uint64_t expect,
-                         uint64_t expect_fflags, uint64_t vlenb,
-                         const char *label)
-{
-    int lambda = 1;
-
-    while (!exact_scale_legal(8, 2, 1, lambda, vlenb)) {
-        lambda *= 2;
-    }
-
-    int M = vlenb / (8 * lambda);
-    uint8_t *X = calloc(vlenb, 1);
-
-    for (int r = 0; r < M; r++) {
-        write_elem(X, r * lambda * 2, 4, big);
-        write_elem(X, r * lambda * 2 + 1, 4, 1);
-    }
-
-    int fail = run_exact_scale(8, 2, 1, lambda, 0, 0, 0, X, 0x7F, 0x7F,
-                               c_init, expect, expect_fflags, vlenb,
-                               emit_vfwmmacc_mx, label);
-    free(X);
-    return fail;
-}
-
 static int test_exact_scale(int accum_sew, int widening, int lmul, int lambda,
                             int altfmt, int in_bytes, uint16_t in,
                             uint8_t scale_a, uint8_t scale_b,
@@ -1427,36 +1395,6 @@ int main(int argc, char **argv)
         for (int lmul = 1; lmul <= 8; lmul *= 2) {
 
             if (!mxint_only) {
-                /* ---- MX FP MACC: vfmmacc (same-width, widening=1) ---- */
-
-                /* f32 × f32 → f32, scale = 1.0×1.0 = 1.0 */
-                fail |= test_mx_fmmacc(4, 4, 1, lmul, lambda, vlenb,
-                                       0, 0, 0, 0x7F, 0x7F,
-                                       emit_vfmmacc_mx,
-                                       "mx vfmmacc f32, sc=1.0");
-                tests++;
-
-                /* f32 × f32 → f32, scale = 2.0×1.0 = 2.0 */
-                fail |= test_mx_fmmacc(4, 4, 1, lmul, lambda, vlenb,
-                                       0, 0, 0, 0x7F, 0x80,
-                                       emit_vfmmacc_mx,
-                                       "mx vfmmacc f32, sc=2.0");
-                tests++;
-
-                /* f16 × f16 → f16, scale = 1.0 */
-                fail |= test_mx_fmmacc(2, 2, 1, lmul, lambda, vlenb,
-                                       0, 0, 0, 0x7F, 0x7F,
-                                       emit_vfmmacc_mx,
-                                       "mx vfmmacc f16, sc=1.0");
-                tests++;
-
-                /* bf16 × bf16 → bf16, scale = 1.0 */
-                fail |= test_mx_fmmacc(2, 2, 1, lmul, lambda, vlenb,
-                                       1, 1, 1, 0x7F, 0x7F,
-                                       emit_vfmmacc_mx,
-                                       "mx vfmmacc bf16, sc=1.0");
-                tests++;
-
                 /* ---- MX FP MACC: vfwmmacc (widening=2) ---- */
 
                 /* e4m3 → f16, scale = 1.0 */
@@ -1466,18 +1404,11 @@ int main(int argc, char **argv)
                                        "mx vfwmmacc e4m3->f16, sc=1.0");
                 tests++;
 
-                /* f16 → f32, scale = 1.0 */
-                fail |= test_mx_fmmacc(4, 2, 2, lmul, lambda, vlenb,
-                                       0, 0, 0, 0x7F, 0x7F,
+                /* e4m3 → bf16, scale = 2.0 */
+                fail |= test_mx_fmmacc(2, 1, 2, lmul, lambda, vlenb,
+                                       1, 0, 0, 0x7F, 0x80,
                                        emit_vfwmmacc_mx,
-                                       "mx vfwmmacc f16->f32, sc=1.0");
-                tests++;
-
-                /* f32 → f64, scale = 2.0 */
-                fail |= test_mx_fmmacc(8, 4, 2, lmul, lambda, vlenb,
-                                       0, 0, 0, 0x7F, 0x80,
-                                       emit_vfwmmacc_mx,
-                                       "mx vfwmmacc f32->f64, sc=2.0");
+                                       "mx vfwmmacc e4m3->bf16, sc=2.0");
                 tests++;
 
                 /* ---- MX FP MACC: vfqwmmacc (widening=4) ---- */
@@ -1489,11 +1420,11 @@ int main(int argc, char **argv)
                                        "mx vfqwmmacc e4m3->f32, sc=1.0");
                 tests++;
 
-                /* f16 → f64, scale = 1.0 */
-                fail |= test_mx_fmmacc(8, 2, 4, lmul, lambda, vlenb,
-                                       0, 0, 0, 0x7F, 0x7F,
+                /* e4m3 → f32, scale = 2.0×1.0 = 2.0 */
+                fail |= test_mx_fmmacc(4, 1, 4, lmul, lambda, vlenb,
+                                       0, 0, 0, 0x7F, 0x80,
                                        emit_vfqwmmacc_mx,
-                                       "mx vfqwmmacc f16->f64, sc=1.0");
+                                       "mx vfqwmmacc e4m3->f32, sc=2.0");
                 tests++;
             }
 
@@ -1513,13 +1444,6 @@ int main(int argc, char **argv)
                                "mxint vfwimmacc I8->BF16 sc=2.0");
             tests++;
 
-            /* I16×I16 → F32, a=1, b=2 */
-            fail |= test_mxint(4, 2, 2, lmul, lambda, vlenb,
-                               0, 1, 2, 0x7F, 0x7F,
-                               emit_vwmmacc_mx,
-                               "mxint vfwimmacc I16->F32");
-            tests++;
-
             /* ---- MXINT: vfqwimmacc (vm=0 of vqwmmacc, widening=4) ---- */
 
             /* I8×I8 → F32, a=3, b=4 */
@@ -1534,13 +1458,6 @@ int main(int argc, char **argv)
                                0, 1, -1, 0x7F, 0x80,
                                emit_vqwmmacc_mx,
                                "mxint vfqwimmacc I8->F32 sc=2.0");
-            tests++;
-
-            /* I16×I16 → F64, a=5, b=6 */
-            fail |= test_mxint(8, 2, 4, lmul, lambda, vlenb,
-                               0, 5, 6, 0x7F, 0x7F,
-                               emit_vqwmmacc_mx,
-                               "mxint vfqwimmacc I16->F64");
             tests++;
 
             if (!mxint_only) {
@@ -1586,31 +1503,34 @@ int main(int argc, char **argv)
              * outside float32 still gives a normal f64 result.
              */
             if (!mxint_only) {
-                fail |= test_mx_fmmacc_in(2, 2, 1, lmul, lambda, vlenb,
+                fail |= test_mx_fmmacc_in(2, 1, 2, lmul, lambda, vlenb,
                                           0, 0, 0, 0xFE, 0xFE, 1,
-                                          emit_vfmmacc_mx,
-                                          "mx vfmmacc f16 zero, sc=2^254");
-                fail |= test_mx_fmmacc_in(2, 2, 1, lmul, lambda, vlenb,
-                                          1, 1, 1, 0xFE, 0xFE, 1,
-                                          emit_vfmmacc_mx,
-                                          "mx vfmmacc bf16 zero, sc=2^254");
-                fail |= test_mx_fmmacc_in(4, 4, 1, lmul, lambda, vlenb,
+                                          emit_vfwmmacc_mx,
+                                          "mx vfwmmacc e4m3->f16 zero, "
+                                          "sc=2^254");
+                fail |= test_mx_fmmacc_in(2, 1, 2, lmul, lambda, vlenb,
+                                          1, 0, 0, 0xFE, 0xFE, 1,
+                                          emit_vfwmmacc_mx,
+                                          "mx vfwmmacc e4m3->bf16 zero, "
+                                          "sc=2^254");
+                fail |= test_mx_fmmacc_in(4, 1, 4, lmul, lambda, vlenb,
                                           0, 0, 0, 0xFE, 0xFE, 1,
-                                          emit_vfmmacc_mx,
-                                          "mx vfmmacc f32 zero, sc=2^254");
+                                          emit_vfqwmmacc_mx,
+                                          "mx vfqwmmacc e4m3->f32 zero, "
+                                          "sc=2^254");
                 fail |= test_mx_fmmacc_in(2, 1, 2, lmul, lambda, vlenb,
                                           0, 0, 0, 0x9E, 0x7F, 1,
                                           emit_vfwmmacc_mx,
                                           "mx vfwmmacc e4m3->f16 zero, "
                                           "sc=2^31");
-                fail |= test_mx_fmmacc(8, 4, 2, lmul, lambda, vlenb,
+                fail |= test_mx_fmmacc(8, 1, 8, lmul, lambda, vlenb,
                                        0, 0, 0, 0xFE, 0xFE,
-                                       emit_vfwmmacc_mx,
-                                       "mx vfwmmacc f32->f64, sc=2^254");
-                fail |= test_mx_fmmacc(8, 4, 2, lmul, lambda, vlenb,
+                                       emit_vf8wmmacc_mx,
+                                       "mx vf8wmmacc e4m3->f64, sc=2^254");
+                fail |= test_mx_fmmacc(8, 1, 8, lmul, lambda, vlenb,
                                        0, 0, 0, 0x01, 0x01,
-                                       emit_vfwmmacc_mx,
-                                       "mx vfwmmacc f32->f64, sc=2^-252");
+                                       emit_vf8wmmacc_mx,
+                                       "mx vf8wmmacc e4m3->f64, sc=2^-252");
                 tests += 6;
             }
 
@@ -1660,11 +1580,9 @@ int main(int argc, char **argv)
         } operand_tests[] = {
             { 2, 0, emit_vwmmacc_mx,  "mxint operands vfwimmacc I8->F16" },
             { 2, 1, emit_vwmmacc_mx,  "mxint operands vfwimmacc I8->BF16" },
-            { 4, 0, emit_vwmmacc_mx,  "mxint operands vfwimmacc I16->F32" },
             { 2, 0, emit_vqwmmacc_mx, "mxint operands vfqimmacc I4->F16" },
             { 2, 1, emit_vqwmmacc_mx, "mxint operands vfqimmacc I4->BF16" },
             { 4, 0, emit_vqwmmacc_mx, "mxint operands vfqimmacc I8->F32" },
-            { 8, 0, emit_vqwmmacc_mx, "mxint operands vfqimmacc I16->F64" },
             { 4, 0, emit_v8wmmacc_mx, "mxint operands vf8wimmacc I4->F32" },
             { 8, 0, emit_v8wmmacc_mx, "mxint operands vf8wimmacc I8->F64" },
         };
@@ -1716,8 +1634,8 @@ int main(int argc, char **argv)
           "nan-scale vfwimmacc I8->BF16" },
         { 4, 4, 1, 1, 0, 1, 0x01,   0, 1, emit_vqwmmacc_mx,
           "nan-scale vfqwimmacc I8->F32" },
-        { 8, 4, 1, 1, 0, 2, 0x0001, 0, 1, emit_vqwmmacc_mx,
-          "nan-scale vfqwimmacc I16->F64" },
+        { 8, 8, 1, 1, 0, 1, 0x01,   0, 1, emit_v8wmmacc_mx,
+          "nan-scale vf8wimmacc I8->F64" },
         { 4, 4, 8, 1, 0, 1, 0x01,   1, 1, emit_vqwmmacc_mx,
           "nan-scale vfqwimmacc I8->F32" },
         { 2, 4, 1, 2, 0, 1, 0x11,   0, 1, emit_vqwmmacc_mx,
@@ -1789,9 +1707,9 @@ int main(int argc, char **argv)
         /* a zero block sum stays zero under the largest scales */
         { 4, 4, 1, 1, 0, 1, 0,      0xFE, 0xFE, 0, 0, 1,
           emit_vqwmmacc_mx, "exact-scale vfqwimmacc I8->F32 zero" },
-        /* 2^2, exponent 254: 2^256 */
-        { 8, 4, 1, 1, 0, 2, 1,      0xFE, 0xFE, 0x4FF0000000000000ull, 0, 1,
-          emit_vqwmmacc_mx, "exact-scale vfqwimmacc I16->F64" },
+        /* 8 * 1 * 1 = 2^3, exponent 254: 2^257 */
+        { 8, 8, 1, 1, 0, 1, 1,      0xFE, 0xFE, 0x5000000000000000ull, 0, 1,
+          emit_v8wmmacc_mx, "exact-scale vf8wimmacc I8->F64" },
         /* 8 * 1 * 1 = 2^3, exponent -254: 2^-251 */
         { 8, 8, 1, 1, 0, 1, 1,      0x00, 0x00, 0x3040000000000000ull, 0, 1,
           emit_v8wmmacc_mx, "exact-scale vf8wimmacc I8->F64" },
@@ -1970,9 +1888,8 @@ int main(int argc, char **argv)
      * NaN and infinite inputs.  Every A and B input is `in`, every scale is
      * 1.0 and C starts at +0.  A NaN input gives the default NaN of C.
      * The OFP8 NaNs are quiet: E5M2 0x7D, whose leading fraction bit is
-     * clear, raises no flag, as E5M2 0x7E and the E4M3 NaN do.  A
-     * signaling F16 or BF16 NaN raises NV (0x10).  inf * inf is inf, and
-     * inf * 0 is the default NaN with NV.
+     * clear, raises no flag, as E5M2 0x7E and the E4M3 NaN do.
+     * inf * inf is inf.
      */
     static const struct {
         int accum_sew, widening, altfmt, altfmt_ab, in_bytes;
@@ -1995,14 +1912,6 @@ int main(int argc, char **argv)
           "special-in vfqwmmacc e4m3->f32 NaN" },
         { 4, 4, 0, 1, 1, 0x7C,   0x7F800000, 0x00, emit_vfqwmmacc_mx,
           "special-in vfqwmmacc e5m2->f32 inf" },
-        { 4, 2, 0, 0, 2, 0x7C01, 0x7FC00000, 0x10, emit_vfwmmacc_mx,
-          "special-in vfwmmacc f16->f32 sNaN" },
-        { 4, 2, 0, 0, 2, 0x7E00, 0x7FC00000, 0x00, emit_vfwmmacc_mx,
-          "special-in vfwmmacc f16->f32 qNaN" },
-        { 4, 2, 0, 1, 2, 0x7F81, 0x7FC00000, 0x10, emit_vfwmmacc_mx,
-          "special-in vfwmmacc bf16->f32 sNaN" },
-        { 4, 2, 0, 0, 2, 0x7C00, 0x7F800000, 0x00, emit_vfwmmacc_mx,
-          "special-in vfwmmacc f16->f32 inf" },
     };
     for (int t = 0; !mxint_only &&
          t < sizeof(special_in_tests) / sizeof(special_in_tests[0]); t++) {
@@ -2109,45 +2018,6 @@ int main(int argc, char **argv)
                                    vlenb,
                                    bs16_tests[t].fmt, bs16_tests[t].emit,
                                    bs16_tests[t].label);
-        tests++;
-    }
-
-    /*
-     * A wide F32 -> F64 group sum S with C far below or far above it.
-     * With rnd = xct, C is added to S exactly; these sums once ran past
-     * the accumulator.  expect[] and expect_fflags[] are indexed xct,
-     * rto, frm.
-     */
-    static const struct {
-        uint32_t big;
-        uint64_t c_init, expect[3];
-        uint64_t expect_fflags[3];
-        const char *label;
-    } wide_sum_tests[] = {
-        /*
-         * S = 2^200 + 2^-298, C = 2^-1074.  xct: 2^200.  rto: S rounds
-         * to odd, 2^200 + 2^148.  frm: 2^200.  All NX.
-         */
-        { 0x71800000, 0x0000000000000001ull,
-          { 0x4C70000000000000ull, 0x4C70000000000001ull,
-            0x4C70000000000000ull }, { 0x01, 0x01, 0x01 },
-          "wide sum vfwmmacc f32->f64, C below" },
-        /*
-         * S = (2^128 - 2^104)^2 + 2^-298, C = 2^350: 2^350, NX.  With
-         * xct, C goes in 648 bits above the smallest product.
-         */
-        { 0x7F7FFFFF, 0x55D0000000000000ull,
-          { 0x55D0000000000000ull, 0x55D0000000000000ull,
-            0x55D0000000000000ull }, { 0x01, 0x01, 0x01 },
-          "wide sum vfwmmacc f32->f64, C above" },
-    };
-    for (int t = 0; !mxint_only &&
-         t < sizeof(wide_sum_tests) / sizeof(wide_sum_tests[0]); t++) {
-        fail |= test_wide_sum(wide_sum_tests[t].big,
-                              wide_sum_tests[t].c_init,
-                              wide_sum_tests[t].expect[rnd],
-                              wide_sum_tests[t].expect_fflags[rnd], vlenb,
-                              wide_sum_tests[t].label);
         tests++;
     }
 

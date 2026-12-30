@@ -7,9 +7,13 @@
  * VL is not a multiple of lambda * LMUL, the exception is raised at run
  * time and must report the PC of the multiply-accumulate.
  *
- * Each case runs the integer vwmmacc.vv and the FP vfwmmacc.vv, with vm=1
+ * Each case runs the integer vqmmacc.vv and the FP vfqmmacc.vv, with vm=1
  * and with vm=0 (MXINT and MX), at SEW=32, LMUL=1 and lambda=2.  With
  * VLEN=256 the C group has 2 registers and A and B have 1 register each.
+ *
+ * With vm=0, only the widening forms with 4-bit or 8-bit inputs are
+ * defined.  test_mx_forms() runs each input and accumulator format that is
+ * legal with vm=1, and checks that vm=0 traps for all other forms.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -17,6 +21,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <ucontext.h>
 
 /* funct6 vm vs2 vs1 funct3 vd OP-V */
@@ -24,12 +29,12 @@
     ((f6) << 26 | (vm) << 25 | (vs2) << 20 | (vs1) << 15 | \
      (f3) << 12 | (vd) << 7 | 0x57u)
 
-#define F6_VWMMACC      0x39u   /* funct3=000 */
-#define F6_VFWMMACC     0x15u   /* funct3=001 */
+#define F6_VQMMACC      0x3Au   /* funct3=000 */
+#define F6_VFQMMACC     0x16u   /* funct3=001 */
 
 /* The four instructions under test, with given vm, vs2, vs1 and vd. */
-#define VWMMACC(vm, vs2, vs1, vd)   MACC(F6_VWMMACC, 0u, vm, vs2, vs1, vd)
-#define VFWMMACC(vm, vs2, vs1, vd)  MACC(F6_VFWMMACC, 1u, vm, vs2, vs1, vd)
+#define VQMMACC(vm, vs2, vs1, vd)   MACC(F6_VQMMACC, 0u, vm, vs2, vs1, vd)
+#define VFQMMACC(vm, vs2, vs1, vd)  MACC(F6_VFQMMACC, 1u, vm, vs2, vs1, vd)
 
 static volatile int sigill_count;      /* written by the SIGILL handler */
 static volatile uintptr_t trap_pc;     /* written by the SIGILL handler */
@@ -96,6 +101,95 @@ static int check(const char *what, int expect)
     return 0;
 }
 
+/* C=v16, A=v8, B=v4, with vm=1 and with vm=0 */
+#define FORM(name, f6, f3)                                              \
+    static void name(void)      { RUN(MACC(f6, f3, 1, 4, 8, 16)); }     \
+    static void name##_mx(void) { RUN(MACC(f6, f3, 0, 4, 8, 16)); }
+
+FORM(vwmmacc,   0x39u, 0u)
+FORM(vqmmacc,   0x3Au, 0u)
+FORM(v8wmmacc,  0x3Bu, 0u)
+FORM(vfmmacc,   0x14u, 1u)
+FORM(vfwmmacc,  0x15u, 1u)
+FORM(vfqmmacc,  0x16u, 1u)
+FORM(vf8wmmacc, 0x17u, 1u)
+
+/*
+ * The encoding maps of the IME spec: one bit per (altfmt_A, altfmt_B,
+ * altfmt), numbered altfmt_A * 4 + altfmt_B * 2 + altfmt.  vm1 has the
+ * forms to run with vm=1, mx the forms that are defined with vm=0.  With
+ * vm=0 the integer instructions accumulate in an FP format; their inputs
+ * are signed, and altfmt selects BF16.
+ */
+static const struct {
+    const char *name;
+    void (*run)(void);
+    void (*run_mx)(void);
+    int sew;
+    uint8_t vm1, mx;
+} forms[] = {
+#define F(insn, sew, vm1, mx)  { #insn, insn, insn##_mx, sew, vm1, mx }
+    F(vwmmacc,    8, 0x55, 0x00),   /* Int4 */
+    F(vwmmacc,   16, 0xFF, 0x03),   /* Int8 -> FP16, BF16 */
+    F(vwmmacc,   32, 0x55, 0x00),   /* Int16 */
+    F(vwmmacc,   64, 0x55, 0x00),   /* Int32 */
+    F(vqmmacc,   16, 0xFF, 0x03),   /* Int4 -> FP16, BF16 */
+    F(vqmmacc,   32, 0x55, 0x01),   /* Int8 -> FP32 */
+    F(vqmmacc,   64, 0x55, 0x00),   /* Int16 */
+    F(v8wmmacc,  32, 0x55, 0x01),   /* Int4 -> FP32 */
+    F(v8wmmacc,  64, 0x55, 0x01),   /* Int8 -> FP64 */
+    F(vfmmacc,    8, 0xFF, 0x00),   /* OFP8 */
+    F(vfmmacc,   16, 0xBD, 0x00),   /* FP16, BF16 */
+    F(vfmmacc,   32, 0x01, 0x00),   /* FP32 */
+    F(vfmmacc,   64, 0x01, 0x00),   /* FP64 */
+    F(vfwmmacc,   8, 0x03, 0x03),   /* OFP4 -> OFP8 */
+    F(vfwmmacc,  16, 0xFF, 0xFF),   /* OFP8 -> FP16, BF16 */
+    F(vfwmmacc,  32, 0x55, 0x00),   /* FP16, BF16 -> FP32 */
+    F(vfwmmacc,  64, 0x01, 0x00),   /* FP32 -> FP64 */
+    F(vfqmmacc,  16, 0x03, 0x03),   /* OFP4 -> FP16, BF16 */
+    F(vfqmmacc,  32, 0x55, 0x55),   /* OFP8 -> FP32 */
+    F(vfqmmacc,  64, 0x55, 0x00),   /* FP16, BF16 -> FP64 */
+    F(vf8wmmacc, 32, 0x01, 0x01),   /* OFP4 -> FP32 */
+    F(vf8wmmacc, 64, 0x55, 0x55),   /* OFP8 -> FP64 */
+#undef F
+};
+
+static int test_mx_forms(void)
+{
+    int fail = 0;
+
+    for (int f = 0; f < sizeof(forms) / sizeof(forms[0]); f++) {
+        /* bs is in bit 3 of i */
+        for (int i = 0; i < 16; i++) {
+            int fmt = 1 << (i & 7);
+            char what[64];
+
+            if (!(forms[f].vm1 & fmt)) {
+                continue;
+            }
+
+            /* LMUL=1, lambda=2, VL=VLMAX */
+            uint64_t vtype = (uint64_t)__builtin_ctz(forms[f].sew / 8) << 3
+                           | (uint64_t)(i & 1) << 8
+                           | (uint64_t)(i >> 1 & 1) << 57
+                           | (uint64_t)(i >> 2 & 1) << 58
+                           | (uint64_t)(i >> 3 & 1) << 59
+                           | 2ull << 60;
+            asm volatile("vsetvl zero, %0, %1" : : "r"(-1l), "r"(vtype));
+
+            snprintf(what, sizeof(what), "%s e%d vtype 0x%lx vm=1",
+                     forms[f].name, forms[f].sew, (unsigned long)vtype);
+            forms[f].run();
+            fail |= check(what, 0);
+
+            what[strlen(what) - 1] = '0';
+            forms[f].run_mx();
+            fail |= check(what, !(forms[f].mx & fmt));
+        }
+    }
+    return fail;
+}
+
 int main(void)
 {
     struct sigaction sa = {
@@ -108,48 +202,48 @@ int main(void)
     set_vtype(-1);
 
     /* Legal: C=v16-v17, A=v8, B=v4, and A or B right after C. */
-    RUN(VWMMACC(1, 4, 8, 16));
-    RUN(VFWMMACC(1, 4, 8, 16));
-    RUN(VWMMACC(0, 4, 8, 16));
-    RUN(VFWMMACC(0, 4, 8, 16));
-    RUN(VWMMACC(1, 18, 8, 16));
-    RUN(VFWMMACC(0, 4, 18, 16));
+    RUN(VQMMACC(1, 4, 8, 16));
+    RUN(VFQMMACC(1, 4, 8, 16));
+    RUN(VQMMACC(0, 4, 8, 16));
+    RUN(VFQMMACC(0, 4, 8, 16));
+    RUN(VQMMACC(1, 18, 8, 16));
+    RUN(VFQMMACC(0, 4, 18, 16));
     /* With vm=1, any operand may be v0. */
-    RUN(VWMMACC(1, 0, 8, 16));
-    RUN(VFWMMACC(1, 4, 0, 16));
-    RUN(VWMMACC(1, 4, 8, 0));
+    RUN(VQMMACC(1, 0, 8, 16));
+    RUN(VFQMMACC(1, 4, 0, 16));
+    RUN(VQMMACC(1, 4, 8, 0));
     fail |= check("legal operands", 0);
 
     /* vstart != 0 */
-    RUN_VSTART(VWMMACC(1, 4, 8, 16));
-    RUN_VSTART(VFWMMACC(1, 4, 8, 16));
-    RUN_VSTART(VWMMACC(0, 4, 8, 16));
-    RUN_VSTART(VFWMMACC(0, 4, 8, 16));
+    RUN_VSTART(VQMMACC(1, 4, 8, 16));
+    RUN_VSTART(VFQMMACC(1, 4, 8, 16));
+    RUN_VSTART(VQMMACC(0, 4, 8, 16));
+    RUN_VSTART(VFQMMACC(0, 4, 8, 16));
     fail |= check("vstart != 0", 4);
 
     /* C overlaps A (vs1): A is the first or the second register of C. */
-    RUN(VWMMACC(1, 4, 16, 16));
-    RUN(VWMMACC(1, 4, 17, 16));
-    RUN(VFWMMACC(1, 4, 17, 16));
-    RUN(VWMMACC(0, 4, 17, 16));
-    RUN(VFWMMACC(0, 4, 16, 16));
+    RUN(VQMMACC(1, 4, 16, 16));
+    RUN(VQMMACC(1, 4, 17, 16));
+    RUN(VFQMMACC(1, 4, 17, 16));
+    RUN(VQMMACC(0, 4, 17, 16));
+    RUN(VFQMMACC(0, 4, 16, 16));
     fail |= check("C overlaps A", 5);
 
     /* C overlaps B (vs2). */
-    RUN(VWMMACC(1, 16, 8, 16));
-    RUN(VWMMACC(1, 17, 8, 16));
-    RUN(VFWMMACC(1, 17, 8, 16));
-    RUN(VWMMACC(0, 16, 8, 16));
-    RUN(VFWMMACC(0, 17, 8, 16));
+    RUN(VQMMACC(1, 16, 8, 16));
+    RUN(VQMMACC(1, 17, 8, 16));
+    RUN(VFQMMACC(1, 17, 8, 16));
+    RUN(VQMMACC(0, 16, 8, 16));
+    RUN(VFQMMACC(0, 17, 8, 16));
     fail |= check("C overlaps B", 5);
 
     /* vm=0: v0 holds the scales, so no operand may overlap it. */
-    RUN(VWMMACC(0, 4, 8, 0));
-    RUN(VFWMMACC(0, 4, 8, 0));
-    RUN(VWMMACC(0, 4, 0, 16));
-    RUN(VFWMMACC(0, 4, 0, 16));
-    RUN(VWMMACC(0, 0, 8, 16));
-    RUN(VFWMMACC(0, 0, 8, 16));
+    RUN(VQMMACC(0, 4, 8, 0));
+    RUN(VFQMMACC(0, 4, 8, 0));
+    RUN(VQMMACC(0, 4, 0, 16));
+    RUN(VFQMMACC(0, 4, 0, 16));
+    RUN(VQMMACC(0, 0, 8, 16));
+    RUN(VFQMMACC(0, 0, 8, 16));
     fail |= check("vm=0 operand overlaps v0", 6);
 
     /*
@@ -158,22 +252,24 @@ int main(void)
      */
     set_vtype(3);
     trap_pc = 0;
-    RUN_AT(VWMMACC(1, 4, 8, 16));
-    fail |= check("vwmmacc odd VL", 1);
+    RUN_AT(VQMMACC(1, 4, 8, 16));
+    fail |= check("vqmmacc odd VL", 1);
     if (trap_pc != expected_pc) {
-        printf("FAIL vwmmacc odd VL: trap PC 0x%lx, expected 0x%lx\n",
+        printf("FAIL vqmmacc odd VL: trap PC 0x%lx, expected 0x%lx\n",
                (unsigned long)trap_pc, (unsigned long)expected_pc);
         fail = 1;
     }
     trap_pc = 0;
-    RUN_AT(VFWMMACC(0, 4, 8, 16));
-    fail |= check("vfwmmacc MX odd VL", 1);
+    RUN_AT(VFQMMACC(0, 4, 8, 16));
+    fail |= check("vfqmmacc MX odd VL", 1);
     if (trap_pc != expected_pc) {
-        printf("FAIL vfwmmacc MX odd VL: trap PC 0x%lx, expected 0x%lx\n",
+        printf("FAIL vfqmmacc MX odd VL: trap PC 0x%lx, expected 0x%lx\n",
                (unsigned long)trap_pc, (unsigned long)expected_pc);
         fail = 1;
     }
     resume_pc = 0;
+
+    fail |= test_mx_forms();
 
     if (fail) {
         printf("FAILED\n");
